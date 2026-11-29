@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -440,7 +441,9 @@ def test_publication_failure_leaves_no_destination_or_staged_files(backup, monke
         return rename(path, target)
 
     monkeypatch.setattr(Path, "rename", fail_copy_publish)
-    assert create_recovery_backup(journal, evidence, destination)["problems"] == {"backup_failed": 1}
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {
+        "backup_failed": 1
+    }
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
 
 
@@ -454,4 +457,33 @@ def test_publication_interrupt_releases_empty_destination(backup, monkeypatch, t
     monkeypatch.setattr(Path, "rename", interrupt)
     with pytest.raises(KeyboardInterrupt):
         create_recovery_backup(journal, evidence, destination)
+    assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
+
+
+def test_sqlite_snapshot_deadline_refuses_publication_and_cleans_staging(
+    backup, monkeypatch, capsys, tmp_path
+):
+    journal, evidence, _, _ = backup
+    destination = tmp_path / "timed-out"
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr("arcloom.recovery.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "arcloom",
+            "recovery-backup",
+            "--journal",
+            str(journal),
+            "--evidence",
+            str(evidence),
+            "--destination",
+            str(destination),
+            "--snapshot-timeout",
+            "1",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    assert json.loads(capsys.readouterr().out)["problems"] == {"backup_timeout": 1}
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))

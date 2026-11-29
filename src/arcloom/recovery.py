@@ -1,6 +1,7 @@
 """Offline verification of a detached journal and evidence backup."""
 
 import hashlib
+import math
 import sqlite3
 import time
 from collections import Counter
@@ -15,8 +16,8 @@ from arcloom.evidence import SHA256, EvidenceStore, verify_receipt
 from arcloom.storage import SCHEMA, canonical, verify_audit_chain
 
 
-def _snapshot(source: Path, target: Path) -> None:
-    deadline = time.monotonic() + 30
+def _snapshot(source: Path, target: Path, timeout_seconds: float) -> None:
+    deadline = time.monotonic() + timeout_seconds
 
     def check_deadline(_status: int, _remaining: int, _total: int) -> None:
         if time.monotonic() >= deadline:
@@ -25,10 +26,12 @@ def _snapshot(source: Path, target: Path) -> None:
     target.touch(mode=0o600, exist_ok=False)
     # Open the live journal read-only, with normal locking and WAL handling.
     with (
-        closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=1)) as live,
+        closing(
+            sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=min(1, timeout_seconds))
+        ) as live,
         closing(sqlite3.connect(target, timeout=1)) as snapshot,
     ):
-        live.backup(snapshot, pages=128, progress=check_deadline, sleep=0.05)
+        live.backup(snapshot, pages=128, progress=check_deadline, sleep=min(0.05, timeout_seconds))
         if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
             raise sqlite3.OperationalError("Could not detach backup from WAL")
 
@@ -40,9 +43,12 @@ def create_recovery_backup(
     *,
     checkpoints: Sequence[AuditCheckpoint] = (),
     receipt_signing_key: str | None = None,
+    snapshot_timeout: float = 30.0,
 ) -> dict:
     """Publish a new, verified backup without altering any existing backup."""
     try:
+        if not math.isfinite(snapshot_timeout) or snapshot_timeout <= 0:
+            return {"status": "invalid", "problems": {"invalid_snapshot_timeout": 1}}
         if not journal.is_file() or not evidence_root.is_dir():
             return {"status": "invalid", "problems": {"source_missing": 1}}
         if destination.exists() or destination.is_symlink():
@@ -58,7 +64,7 @@ def create_recovery_backup(
             staged = Path(temporary) / "snapshot"
             staged.mkdir(mode=0o700)
             copied_journal = staged / "journal.sqlite3"
-            _snapshot(source, copied_journal)
+            _snapshot(source, copied_journal, snapshot_timeout)
             original = EvidenceStore(evidence_root, create=False)
             copied = EvidenceStore(staged / "evidence")
             # Derive evidence references only from the frozen journal snapshot.

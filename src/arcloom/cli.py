@@ -153,6 +153,13 @@ def main() -> None:
     backup.add_argument("--journal", type=Path, required=True)
     backup.add_argument("--evidence", type=Path, required=True)
     backup.add_argument("--destination", type=Path, required=True)
+    backup.add_argument(
+        "--snapshot-timeout",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="Deadline for SQLite snapshot copying (default: 30 seconds)",
+    )
     for command in (recovery, backup):
         command.add_argument(
             "--verify-receipt-signatures",
@@ -205,6 +212,7 @@ def main() -> None:
                 args.destination,
                 checkpoints=checkpoints,
                 receipt_signing_key=receipt_signing_key,
+                snapshot_timeout=args.snapshot_timeout,
             )
         else:
             report = check_recovery(
