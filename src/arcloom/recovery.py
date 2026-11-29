@@ -1,13 +1,87 @@
 """Offline verification of a detached journal and evidence backup."""
 
 import sqlite3
+import time
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from arcloom.domain import AuditCheckpoint, DomainError
 from arcloom.evidence import EvidenceStore
 from arcloom.storage import SCHEMA, verify_audit_chain
+
+
+def _snapshot(source: Path, target: Path) -> None:
+    deadline = time.monotonic() + 30
+
+    def check_deadline(_status: int, _remaining: int, _total: int) -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("SQLite backup did not finish before its deadline")
+
+    target.touch(mode=0o600, exist_ok=False)
+    # Open the live journal read-only, with normal locking and WAL handling.
+    with (
+        closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=1)) as live,
+        closing(sqlite3.connect(target, timeout=1)) as snapshot,
+    ):
+        live.backup(snapshot, pages=128, progress=check_deadline, sleep=0.05)
+        if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise sqlite3.OperationalError("Could not detach backup from WAL")
+
+
+def create_recovery_backup(journal: Path, evidence_root: Path, destination: Path) -> dict:
+    """Publish a new, verified backup without altering any existing backup."""
+    try:
+        if not journal.is_file() or not evidence_root.is_dir():
+            return {"status": "invalid", "problems": {"source_missing": 1}}
+        if destination.exists() or destination.is_symlink():
+            return {"status": "invalid", "problems": {"destination_exists": 1}}
+        source = journal.resolve(strict=True)
+        evidence_root = evidence_root.resolve(strict=True)
+        destination = destination.parent.resolve(strict=True) / destination.name
+        if destination.is_relative_to(evidence_root):
+            return {"status": "invalid", "problems": {"destination_inside_evidence": 1}}
+        with TemporaryDirectory(
+            prefix=".arcloom-backup-", dir=destination.parent, ignore_cleanup_errors=True
+        ) as temporary:
+            staged = Path(temporary) / "snapshot"
+            staged.mkdir(mode=0o700)
+            copied_journal = staged / "journal.sqlite3"
+            _snapshot(source, copied_journal)
+            original = EvidenceStore(evidence_root, create=False)
+            copied = EvidenceStore(staged / "evidence")
+            # Derive evidence references only from the frozen journal snapshot.
+            with closing(
+                sqlite3.connect(f"{copied_journal.as_uri()}?mode=ro&immutable=1", uri=True)
+            ) as conn:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                if not _has_expected_schema(conn):
+                    return {"status": "invalid", "problems": {"journal_schema_mismatch": 1}}
+                for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
+                    original.copy_to(tenant, sha, copied)
+            report = check_recovery(copied_journal, copied.root)
+            if report["status"] != "ok":
+                return report
+
+            # Claim a new outer directory exclusively, then expose the entire snapshot at once.
+            try:
+                destination.mkdir(mode=0o700)
+            except FileExistsError:
+                return {"status": "invalid", "problems": {"destination_exists": 1}}
+            try:
+                staged.rename(destination / "snapshot")
+            except OSError:
+                destination.rmdir()
+                raise
+            return report
+    except DomainError as exc:
+        code = exc.code
+    except TimeoutError:
+        code = "backup_timeout"
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
+        code = "backup_failed"
+    return {"status": "invalid", "problems": {code: 1}}
 
 
 def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
@@ -17,6 +91,12 @@ def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
             "SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
         )
     }
+
+
+def _has_expected_schema(conn: sqlite3.Connection) -> bool:
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.executescript(SCHEMA)
+        return _schema(conn) == _schema(reference)
 
 
 def _has_sidecars(journal: Path) -> bool:
@@ -80,11 +160,9 @@ def _check_backup(
         if [row[0] for row in conn.execute("PRAGMA integrity_check(1)")] != ["ok"]:
             problems["sqlite_integrity"] += 1
             return False
-        with closing(sqlite3.connect(":memory:")) as reference:
-            reference.executescript(SCHEMA)
-            if _schema(conn) != _schema(reference):
-                problems["journal_schema_mismatch"] += 1
-                return False
+        if not _has_expected_schema(conn):
+            problems["journal_schema_mismatch"] += 1
+            return False
         if [row[0] for row in conn.execute("SELECT version FROM schema_version")] != [1]:
             problems["journal_schema_version"] += 1
             return False

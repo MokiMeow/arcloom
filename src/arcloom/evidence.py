@@ -40,7 +40,9 @@ class EvidenceStore:
         return directory / f"{sha}.json"
 
     def put(self, tenant: str, value: dict[str, Any]) -> str:
-        data = canonical(value).encode()
+        return self._put_bytes(tenant, canonical(value).encode())
+
+    def _put_bytes(self, tenant: str, data: bytes) -> str:
         if len(data) > 128 * 1024:
             raise DomainError("evidence_too_large", "Evidence exceeded the size limit", 413)
         sha = digest(data)
@@ -63,6 +65,17 @@ class EvidenceStore:
         return sha
 
     def get(self, tenant: str, sha: str) -> dict:
+        data = self._read_bytes(tenant, sha)
+        try:
+            return json.loads(data)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise DomainError("evidence_integrity", "Invalid evidence artifact", 409) from exc
+
+    def copy_to(self, tenant: str, sha: str, destination: "EvidenceStore") -> None:
+        """Copy the exact verified bytes to another store."""
+        destination._put_bytes(tenant, self._read_bytes(tenant, sha))
+
+    def _read_bytes(self, tenant: str, sha: str) -> bytes:
         path = self._path(tenant, sha)
         if path.is_symlink():
             raise DomainError("evidence_integrity", "Evidence integrity check failed", 409)
@@ -77,7 +90,4 @@ class EvidenceStore:
             raise DomainError("evidence_missing", "Evidence artifact is missing", 404) from exc
         if len(data) > 128 * 1024 or not hmac.compare_digest(digest(data), sha):
             raise DomainError("evidence_integrity", "Evidence integrity check failed", 409)
-        try:
-            return json.loads(data)
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise DomainError("evidence_integrity", "Invalid evidence artifact", 409) from exc
+        return data

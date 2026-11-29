@@ -29,7 +29,13 @@ Use `arcloom demo --workspace data/presentation --port 8002` for a separate pers
 
 ## Backup and recovery
 
-For a controlled backup, stop mutation and workers. Save/checkpoint the graph, use SQLite's backup API rather than copying an active WAL database, and copy the evidence directory with separately secured configuration. After restoring, verify the audit head and representative artifact hashes. Perform a full restore exercise before relying on that procedure for durable service operation.
+Use a private, already existing destination parent outside the repository. `recovery-backup` creates a consistent SQLite snapshot using the Online Backup API, copies exactly the evidence referenced by it, and runs the offline verifier before publishing. Writers can continue committing to the source journal. If a referenced artifact is missing or fails its hash check, the command fails and publishes no snapshot. The command refuses an existing destination and does not load workspace settings. [SQLite Online Backup API](https://www.sqlite.org/backup.html), [Python SQLite backup](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
+
+```sh
+arcloom recovery-backup --journal data/journal.sqlite3 --evidence data/evidence --destination /private/backups/backup-001
+```
+
+The newly published files are in `/private/backups/backup-001/snapshot/`. Save graph state and private configuration independently. Quiesce writers when your recovery plan needs a coordinated checkpoint across those stores. Verify the audit head after restoring and perform a full restore exercise before relying on the procedure.
 
 Before restoring, inspect the detached SQLite backup and its matching evidence directory offline. Keep these files stable for the duration of the check. The database must be a standalone file with no WAL, shared-memory, or rollback-journal sidecars. The check rejects any detected journal changes during verification. Keep the backup and any checkpoint outside the repo and under the same access controls as production data.
 

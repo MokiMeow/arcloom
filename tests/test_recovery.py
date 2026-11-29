@@ -8,8 +8,8 @@ import pytest
 from arcloom.cli import main
 from arcloom.domain import AuditCheckpoint
 from arcloom.evidence import EvidenceStore
-from arcloom.recovery import check_recovery
-from arcloom.storage import Store
+from arcloom.recovery import check_recovery, create_recovery_backup
+from arcloom.storage import Store, digest
 
 
 @pytest.fixture
@@ -156,3 +156,118 @@ def test_missing_backup_paths_and_uninitialized_journal(tmp_path):
         "journal_has_no_tenants": 1,
     }
     assert not missing_journal.exists() and not missing_evidence.exists()
+
+
+def test_backup_cli_publishes_one_wal_snapshot_and_only_its_evidence(
+    backup, monkeypatch, capsys, tmp_path
+):
+    journal, evidence, checkpoint, artifact = backup
+    EvidenceStore(evidence).put("tenant-a", {"fixture": "unreferenced"})
+    destination = tmp_path / "new-backup"
+    monkeypatch.setattr(
+        "arcloom.config.Settings", lambda: pytest.fail("Settings must stay offline")
+    )
+    args = [
+        "arcloom",
+        "recovery-backup",
+        "--journal",
+        str(journal),
+        "--evidence",
+        str(evidence),
+        "--destination",
+        str(destination),
+    ]
+    monkeypatch.setattr("sys.argv", args)
+    with closing(sqlite3.connect(journal)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        Store.event(writer, "tenant-a", "fixture", "owner", "before", {})
+        writer.commit()
+        original_copy = EvidenceStore.copy_to
+
+        def write_during_copy(source, tenant, sha, target):
+            Store.event(writer, "tenant-a", "fixture", "owner", "during", {})
+            writer.commit()
+            assert not destination.exists()
+            original_copy(source, tenant, sha, target)
+
+        monkeypatch.setattr(EvidenceStore, "copy_to", write_during_copy)
+        main()
+        assert json.loads(capsys.readouterr().out)["checked"] == {
+            "tenants": 2,
+            "events": 3,
+            "artifacts": 1,
+        }
+        assert writer.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
+
+    snapshot = destination / "snapshot"
+    result = check_recovery(snapshot / "journal.sqlite3", snapshot / "evidence", checkpoint)
+    assert result["status"] == "ok" and result["checkpoint_verified"]
+    assert [path.read_bytes() for path in (snapshot / "evidence").glob("*/*.json")] == [
+        artifact.read_bytes()
+    ]
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    assert json.loads(capsys.readouterr().out)["problems"] == {"destination_exists": 1}
+    assert check_recovery(snapshot / "journal.sqlite3", snapshot / "evidence") == {
+        **result,
+        "checkpoint_verified": False,
+    }
+
+
+@pytest.mark.parametrize("code", ["evidence_missing", "evidence_integrity"])
+def test_backup_rejects_damaged_source_without_publishing(backup, tmp_path, code):
+    journal, evidence, _, artifact = backup
+    if code == "evidence_missing":
+        artifact.unlink()
+    else:
+        artifact.write_text("{}", encoding="utf-8")
+    destination = tmp_path / "new-backup"
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {code: 1}
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".arcloom-backup-*"))
+
+
+def test_backup_does_not_replace_a_destination_created_mid_copy(backup, monkeypatch, tmp_path):
+    journal, evidence, _, _ = backup
+    destination = tmp_path / "competitor"
+    copy = EvidenceStore.copy_to
+
+    def create_competitor(source, tenant, sha, target):
+        destination.mkdir()
+        copy(source, tenant, sha, target)
+
+    monkeypatch.setattr(EvidenceStore, "copy_to", create_competitor)
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {
+        "destination_exists": 1,
+    }
+    assert list(destination.iterdir()) == []
+
+
+def test_backup_preserves_hash_valid_evidence_bytes(backup, tmp_path):
+    journal, evidence, _, artifact = backup
+    data = b'{ "fixture": "noncanonical JSON" }\n'
+    sha = digest(data)
+    artifact.with_name(f"{sha}.json").write_bytes(data)
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute("UPDATE runs SET evidence_hash=?", (sha,))
+    destination = tmp_path / "new-backup"
+    assert create_recovery_backup(journal, evidence, destination)["status"] == "ok"
+    stored = list((destination / "snapshot" / "evidence").glob("*/*.json"))
+    assert len(stored) == 1
+    assert stored[0].name == f"{sha}.json" and stored[0].read_bytes() == data
+
+
+def test_backup_rejects_unexpected_schema_before_copying_evidence(backup, monkeypatch, tmp_path):
+    journal, evidence, _, _ = backup
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute("ALTER TABLE runs RENAME TO unexpected_runs")
+        conn.execute("CREATE VIEW runs AS SELECT * FROM unexpected_runs")
+    monkeypatch.setattr(
+        EvidenceStore, "copy_to", lambda *args: pytest.fail("Evidence read too early")
+    )
+    destination = tmp_path / "new-backup"
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {
+        "journal_schema_mismatch": 1,
+    }
+    assert not destination.exists()

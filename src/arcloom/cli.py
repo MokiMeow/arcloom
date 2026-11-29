@@ -130,6 +130,10 @@ def main() -> None:
     recovery.add_argument("--journal", type=Path, required=True)
     recovery.add_argument("--evidence", type=Path, required=True)
     recovery.add_argument("--checkpoint", type=Path, help="Independently saved audit checkpoint JSON")
+    backup = sub.add_parser("recovery-backup", help="Create and verify a new detached backup")
+    backup.add_argument("--journal", type=Path, required=True)
+    backup.add_argument("--evidence", type=Path, required=True)
+    backup.add_argument("--destination", type=Path, required=True)
     sub.add_parser("providers", help="Show provider configuration without secrets")
     sub.add_parser(
         "provider-test", help="Explicitly call the selected provider with a synthetic diagnostic"
@@ -146,6 +150,14 @@ def main() -> None:
         "--workspace", type=Path, default=None, help="Use an existing presentation workspace"
     )
     args = parser.parse_args()
+    if args.command == "recovery-backup":
+        from arcloom.recovery import create_recovery_backup
+
+        report = create_recovery_backup(args.journal, args.evidence, args.destination)
+        print(json.dumps(report, indent=2))
+        if report["status"] != "ok":
+            parser.exit(1)
+        return
     if args.command == "recovery-check":
         from arcloom.domain import AuditCheckpoint
         from arcloom.recovery import check_recovery
