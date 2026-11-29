@@ -100,6 +100,14 @@ ARCLOOM_TEST_GRAPH=lite uv run --frozen pytest -q --cov=arcloom
 
 Integration tests use actual FalkorDB and fail rather than replace it with a fake. Unit tests explicitly inject graph doubles to exercise failures and invariants; the application has no runtime fake-graph mode. The Windows WSL helper runs FalkorDB 4.18.3 from FalkorDBLite 0.10.0. Compose pins 4.22.1; the local server tests do not establish container-image parity.
 
+For a local installed-package recovery drill, use a separate virtual environment with
+`uv sync --frozen --no-editable --extra dev`. The local build cache checks
+modification times for package metadata and Python source files before reusing a wheel.
+Run the installed `arcloom` from the fixture directory. When running
+`pytest -o pythonpath= tests/test_recovery.py tests/test_cli.py`, the empty
+`pythonpath` setting exercises the installed package instead of the source tree.
+[uv cache keys](https://docs.astral.sh/uv/concepts/cache/#dynamic-metadata)
+
 ## Frontend and browser checks
 
 ```bash
