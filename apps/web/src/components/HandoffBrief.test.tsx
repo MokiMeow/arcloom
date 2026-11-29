@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api";
 import type { HandoffPacket } from "../types";
 import { HandoffBrief } from "./HandoffBrief";
 
@@ -10,10 +17,14 @@ const { remote, useRemote } = vi.hoisted(() => ({
     data: null as HandoffPacket | null,
     error: null as string | null,
     loading: false,
+    refresh: vi.fn(),
   },
   useRemote: vi.fn(),
 }));
-vi.mock("../api", () => ({ useRemote }));
+vi.mock("../api", async (original) => ({
+  ...(await original<typeof import("../api")>()),
+  useRemote,
+}));
 const hash = "a".repeat(64);
 const packet: HandoffPacket = {
   schemaVersion: 1,
@@ -106,6 +117,8 @@ const packet: HandoffPacket = {
   packet_sha256: "b".repeat(64),
 };
 beforeEach(() => {
+  useRemote.mockClear();
+  remote.refresh.mockClear();
   remote.data = structuredClone(packet);
   remote.error = null;
   remote.loading = false;
@@ -114,6 +127,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 function setup(browserToolsAvailable = false) {
@@ -130,9 +144,63 @@ function setup(browserToolsAvailable = false) {
   return { ...result, openCase, openMemory };
 }
 describe("structured memory handoff", () => {
+  it("enables export when a temporary graph response settles", async () => {
+    const api = await vi.importActual<typeof import("../api")>("../api");
+    useRemote.mockImplementation(api.useRemote);
+    vi.useFakeTimers();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "graph_sync_pending", message: "Synchronizing" } },
+          { status: 503 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(packet));
+    vi.stubGlobal("fetch", fetcher);
+    setup();
+    const exportButton = screen.getByRole("button", { name: "Export handoff" });
+    expect(exportButton).toBeDisabled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(exportButton).toBeEnabled();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("only retries explicit temporary handoff errors", () => {
+    setup();
+    const retry = useRemote.mock.calls[0][3];
+    expect(
+      retry.shouldRetry(new ApiError("Pending", 503, "graph_sync_pending")),
+    ).toBe(true);
+    expect(
+      retry.shouldRetry(new ApiError("Changed", 409, "analysis_changed")),
+    ).toBe(true);
+    expect(
+      retry.shouldRetry(new ApiError("Unavailable", 503, "graph_unavailable")),
+    ).toBe(false);
+    expect(
+      retry.shouldRetry(new ApiError("Invalid", 409, "handoff_integrity")),
+    ).toBe(false);
+  });
+  it("keeps export disabled and offers a manual retry after a request fails", () => {
+    remote.error = "Graph memory is still synchronizing";
+    setup();
+    expect(
+      screen.getByRole("button", { name: "Export handoff" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry handoff" }));
+    expect(remote.refresh).toHaveBeenCalledOnce();
+  });
   it("loads once per revision without an audit polling interval", () => {
     setup();
-    expect(useRemote).toHaveBeenCalledWith("/api/memory/handoff", 3);
+    expect(useRemote).toHaveBeenCalledWith(
+      "/api/memory/handoff",
+      3,
+      0,
+      expect.objectContaining({ shouldRetry: expect.any(Function) }),
+    );
     expect(screen.getByText("r1")).toBeVisible();
     expect(screen.getByText("verified finding")).toBeVisible();
     expect(screen.getByText("eligible follow-up")).toBeVisible();

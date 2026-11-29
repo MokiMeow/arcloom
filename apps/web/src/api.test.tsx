@@ -331,6 +331,142 @@ describe("remote resources", () => {
     expect(result.current.data).toEqual({ count: 4 });
   });
 
+  it("retries a settling response until it receives fresh data", async () => {
+    vi.useFakeTimers();
+    const retry = {
+      delays: [250, 500],
+      shouldRetry: (error: unknown) =>
+        error instanceof ApiError && error.code === "graph_sync_pending",
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "graph_sync_pending" } },
+          { status: 503 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json({ current: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { result } = renderHook(() =>
+      useRemote<{ current: boolean }>("/api/memory/handoff", 0, 0, retry),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(249);
+    });
+    expect(result.current).toMatchObject({
+      data: null,
+      error: null,
+      loading: true,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current).toMatchObject({
+      data: { current: true },
+      error: null,
+      loading: false,
+    });
+  });
+
+  it("bounds a retryable failure and honors revision changes and unmount", async () => {
+    vi.useFakeTimers();
+    const retry = { delays: [250], shouldRetry: () => true };
+    const fetcher = vi
+      .fn()
+      .mockImplementation(async () =>
+        Response.json(
+          { error: { message: "Still synchronizing" } },
+          { status: 503 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetcher);
+    const { result, rerender, unmount } = renderHook(
+      ({ revision }) => useRemote("/api/memory/handoff", revision, 0, retry),
+      { initialProps: { revision: 1 } },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    rerender({ revision: 2 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(result.current).toMatchObject({
+      error: "Still synchronizing",
+      loading: false,
+    });
+    rerender({ revision: 3 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps a retried resource to one active manual refresh", async () => {
+    const next = deferred<Response>();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Unavailable" } }, { status: 503 }),
+      )
+      .mockReturnValueOnce(next.promise);
+    vi.stubGlobal("fetch", fetcher);
+    const retry = { delays: [250], shouldRetry: () => false };
+    const { result } = renderHook(() =>
+      useRemote<{ current: boolean }>("/api/memory/handoff", 1, 0, retry),
+    );
+    await waitFor(() => expect(result.current.error).toBe("Unavailable"));
+    act(() => {
+      void result.current.refresh();
+      void result.current.refresh();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(result.current.loading).toBe(true);
+    await act(async () => next.resolve(Response.json({ current: true })));
+    expect(result.current).toMatchObject({
+      data: { current: true },
+      error: null,
+      loading: false,
+    });
+  });
+
+  it("hides a settled handoff during a switch and ignores a late prior revision", async () => {
+    const prior = deferred<Response>();
+    const latest = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ title: "Settled" }))
+        .mockReturnValueOnce(prior.promise)
+        .mockReturnValueOnce(latest.promise),
+    );
+    const retry = { delays: [250], shouldRetry: () => false };
+    const { result, rerender } = renderHook(
+      ({ revision }) =>
+        useRemote<{ title: string }>("/api/memory/handoff", revision, 0, retry),
+      { initialProps: { revision: 1 } },
+    );
+    await waitFor(() => expect(result.current.data?.title).toBe("Settled"));
+    rerender({ revision: 2 });
+    expect(result.current).toMatchObject({ data: null, loading: true });
+    rerender({ revision: 3 });
+    await act(async () => prior.resolve(Response.json({ title: "Late" })));
+    expect(result.current).toMatchObject({ data: null, loading: true });
+    await act(async () => latest.resolve(Response.json({ title: "Latest" })));
+    expect(result.current).toMatchObject({
+      data: { title: "Latest" },
+      loading: false,
+    });
+  });
+
   it("does not let an older path overwrite a newer result", async () => {
     const pending = deferred<Response>();
     vi.stubGlobal(
