@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,7 +32,13 @@ def _snapshot(source: Path, target: Path) -> None:
             raise sqlite3.OperationalError("Could not detach backup from WAL")
 
 
-def create_recovery_backup(journal: Path, evidence_root: Path, destination: Path) -> dict:
+def create_recovery_backup(
+    journal: Path,
+    evidence_root: Path,
+    destination: Path,
+    *,
+    checkpoints: Sequence[AuditCheckpoint] = (),
+) -> dict:
     """Publish a new, verified backup without altering any existing backup."""
     try:
         if not journal.is_file() or not evidence_root.is_dir():
@@ -61,7 +68,7 @@ def create_recovery_backup(journal: Path, evidence_root: Path, destination: Path
                     return {"status": "invalid", "problems": {"journal_schema_mismatch": 1}}
                 for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
                     original.copy_to(tenant, sha, copied)
-            report = check_recovery(copied_journal, copied.root)
+            report = check_recovery(copied_journal, copied.root, checkpoints=checkpoints)
             if report["status"] != "ok":
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
@@ -123,14 +130,19 @@ def check_recovery(
     checkpoint: AuditCheckpoint | None = None,
     *,
     expected_journal_sha256: str | None = None,
+    checkpoints: Sequence[AuditCheckpoint] = (),
 ) -> dict:
     """Inspect immutable backup files without starting or modifying a workspace."""
     problems: Counter[str] = Counter()
     checked = {"tenants": 0, "events": 0, "artifacts": 0}
     checkpoint_verified = False
     digest_verified = False
+    entries = [checkpoint, *checkpoints] if checkpoint is not None else checkpoints
+    anchors = {entry.tenant: entry for entry in entries}
     try:
-        if not journal.is_file():
+        if len(anchors) != len(entries):
+            problems["duplicate_checkpoint_tenant"] += 1
+        elif not journal.is_file():
             problems["journal_missing"] += 1
         else:
             journal = journal.resolve(strict=True)
@@ -148,7 +160,7 @@ def check_recovery(
                         digest_verified = True
                 if not problems:
                     checkpoint_verified = _check_backup(
-                        journal, evidence_root, checkpoint, checked, problems
+                        journal, evidence_root, anchors, checked, problems
                     )
                 if _has_sidecars(journal) or _file_stamp(journal) != stamp:
                     problems["journal_changed_during_check"] += 1
@@ -175,7 +187,7 @@ def check_recovery(
 def _check_backup(
     journal: Path,
     evidence_root: Path,
-    checkpoint: AuditCheckpoint | None,
+    anchors: dict[str, AuditCheckpoint],
     checked: dict[str, int],
     problems: Counter[str],
 ) -> bool:
@@ -203,18 +215,19 @@ def _check_backup(
         tenants = {row[0] for row in conn.execute("SELECT id FROM tenants")}
         if not tenants:
             problems["journal_has_no_tenants"] += 1
-        if checkpoint is not None and checkpoint.tenant not in tenants:
-            problems["checkpoint_tenant_missing"] += 1
-        checkpoint_verified = False
+        problems["checkpoint_tenant_missing"] += len(anchors.keys() - tenants)
+        verified_anchors = 0
         for tenant in sorted(tenants):
-            anchor = checkpoint if checkpoint is not None and checkpoint.tenant == tenant else None
+            anchor = anchors.get(tenant)
             audit = verify_audit_chain(conn, tenant, anchor)
             checked["tenants"] += 1
             checked["events"] += audit["checked"]
             if not audit["valid"]:
                 problems["audit_chain"] += 1
             elif anchor is not None:
-                checkpoint_verified = True
+                verified_anchors += 1
+
+        checkpoint_verified = bool(anchors) and verified_anchors == len(anchors)
 
         if not evidence_root.is_dir():
             problems["evidence_directory_missing"] += 1

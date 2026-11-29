@@ -9,7 +9,7 @@ from arcloom.cli import main
 from arcloom.domain import AuditCheckpoint
 from arcloom.evidence import EvidenceStore
 from arcloom.recovery import check_recovery, create_recovery_backup
-from arcloom.storage import Store, digest
+from arcloom.storage import Store, digest, verify_audit_chain
 
 
 @pytest.fixture
@@ -303,3 +303,44 @@ def test_trusted_journal_digest_detects_changes_outside_audit_chain(
         main()
     assert error.value.code == 1
     assert json.loads(capsys.readouterr().out)["problems"] == {"journal_sha256_mismatch": 1}
+
+
+def test_backup_checks_all_saved_prefixes_before_publication(backup, monkeypatch, capsys, tmp_path):
+    journal, evidence, a, _ = backup
+    with closing(sqlite3.connect(journal)) as conn:
+        conn.row_factory = sqlite3.Row
+        b = AuditCheckpoint.model_validate(verify_audit_chain(conn, "tenant-b")["checkpoint"])
+    a_path, b_path = tmp_path / "a.json", tmp_path / "b.json"
+    a_path.write_text(a.model_dump_json(), encoding="utf-8")
+    b_path.write_text(b.model_dump_json(), encoding="utf-8")
+    destination = tmp_path / "valid"
+    args = [
+        "arcloom",
+        "recovery-backup",
+        "--journal",
+        str(journal),
+        "--evidence",
+        str(evidence),
+        "--checkpoint",
+        str(a_path),
+        "--checkpoint",
+        str(b_path),
+        "--destination",
+        str(destination),
+    ]
+    monkeypatch.setattr("sys.argv", args)
+    main()
+    assert json.loads(capsys.readouterr().out)["checkpoint_verified"] is True
+
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute("DELETE FROM events WHERE tenant='tenant-b'")
+    rejected = tmp_path / "rejected"
+    args[-1] = str(rejected)
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1 and not rejected.exists()
+    report = json.loads(capsys.readouterr().out)
+    assert report["checkpoint_verified"] is False and report["problems"] == {"audit_chain": 1}
+    assert create_recovery_backup(journal, evidence, rejected, checkpoints=[a, a])["problems"] == {
+        "duplicate_checkpoint_tenant": 1,
+    }

@@ -126,15 +126,26 @@ def main() -> None:
         "doctor", help="Check graph synchronization, runner health, and audit integrity"
     )
     doctor_parser.add_argument("--workspace", type=Path, default=None)
-    recovery = sub.add_parser("recovery-check", help="Verify a detached journal and evidence backup")
+    recovery = sub.add_parser(
+        "recovery-check", help="Verify a detached journal and evidence backup"
+    )
     recovery.add_argument("--journal", type=Path, required=True)
     recovery.add_argument("--evidence", type=Path, required=True)
-    recovery.add_argument("--checkpoint", type=Path, help="Independently saved audit checkpoint JSON")
-    recovery.add_argument("--expected-journal-sha256", help="Trusted digest of the detached journal")
+    recovery.add_argument(
+        "--expected-journal-sha256", help="Trusted digest of the detached journal"
+    )
     backup = sub.add_parser("recovery-backup", help="Create and verify a new detached backup")
     backup.add_argument("--journal", type=Path, required=True)
     backup.add_argument("--evidence", type=Path, required=True)
     backup.add_argument("--destination", type=Path, required=True)
+    for command in (recovery, backup):
+        command.add_argument(
+            "--checkpoint",
+            type=Path,
+            action="append",
+            default=[],
+            help="Independently saved audit checkpoint JSON (repeatable)",
+        )
     sub.add_parser("providers", help="Show provider configuration without secrets")
     sub.add_parser(
         "provider-test", help="Explicitly call the selected provider with a synthetic diagnostic"
@@ -151,29 +162,28 @@ def main() -> None:
         "--workspace", type=Path, default=None, help="Use an existing presentation workspace"
     )
     args = parser.parse_args()
-    if args.command == "recovery-backup":
-        from arcloom.recovery import create_recovery_backup
-
-        report = create_recovery_backup(args.journal, args.evidence, args.destination)
-        print(json.dumps(report, indent=2))
-        if report["status"] != "ok":
-            parser.exit(1)
-        return
-    if args.command == "recovery-check":
+    if args.command in {"recovery-check", "recovery-backup"}:
         from arcloom.domain import AuditCheckpoint
-        from arcloom.recovery import check_recovery
+        from arcloom.recovery import check_recovery, create_recovery_backup
 
-        checkpoint = None
-        if args.checkpoint is not None:
-            try:
-                checkpoint = AuditCheckpoint.model_validate_json(args.checkpoint.read_bytes())
-            except (OSError, ValueError):
-                print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
-                parser.exit(2)
-        report = check_recovery(
-            args.journal, args.evidence, checkpoint,
-            expected_journal_sha256=args.expected_journal_sha256,
-        )
+        try:
+            checkpoints = [
+                AuditCheckpoint.model_validate_json(path.read_bytes()) for path in args.checkpoint
+            ]
+        except (OSError, ValueError):
+            print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
+            parser.exit(2)
+        if args.command == "recovery-backup":
+            report = create_recovery_backup(
+                args.journal, args.evidence, args.destination, checkpoints=checkpoints
+            )
+        else:
+            report = check_recovery(
+                args.journal,
+                args.evidence,
+                checkpoints=checkpoints,
+                expected_journal_sha256=args.expected_journal_sha256,
+            )
         print(json.dumps(report, indent=2))
         if report["status"] != "ok":
             parser.exit(1)
