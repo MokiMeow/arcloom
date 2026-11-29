@@ -1,6 +1,7 @@
 """Offline verification of a detached journal and evidence backup."""
 
 import hashlib
+import json
 import math
 import os
 import sqlite3
@@ -150,6 +151,41 @@ def _journal_sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _check_observed_runs(conn: sqlite3.Connection, problems: Counter[str]) -> None:
+    observed_runs: set[str] = set()
+    events = conn.execute(
+        "SELECT tenant,object_id,payload FROM events WHERE kind='execution.observed'"
+    )
+    for event in events:
+        try:
+            payload = json.loads(event["payload"])
+        except (ValueError, TypeError, RecursionError):
+            payload = None
+        run_id = payload.get("run_id") if isinstance(payload, dict) else None
+        if not isinstance(run_id, str) or not run_id:
+            problems["execution_event_invalid"] += 1
+            continue
+        if run_id in observed_runs:
+            problems["duplicate_execution_event"] += 1
+            continue
+        run = conn.execute(
+            "SELECT tenant,case_id,outcome,evidence_hash FROM runs WHERE id=?", (run_id,)
+        ).fetchone()
+        if run is None:
+            problems["execution_event_without_run"] += 1
+            continue
+        observed_runs.add(run_id)
+        if tuple(run) != (
+            event["tenant"],
+            event["object_id"],
+            payload.get("outcome"),
+            payload.get("evidence_hash"),
+        ):
+            problems["execution_event_run_mismatch"] += 1
+    run_count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+    problems["run_without_execution_event"] += run_count - len(observed_runs)
+
+
 def check_recovery(
     journal: Path,
     evidence_root: Path,
@@ -258,6 +294,7 @@ def _check_backup(
                 verified_anchors += 1
 
         checkpoint_verified = bool(anchors) and verified_anchors == len(anchors)
+        _check_observed_runs(conn, problems)
 
         if not evidence_root.is_dir():
             problems["evidence_directory_missing"] += 1

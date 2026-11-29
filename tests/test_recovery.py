@@ -18,6 +18,23 @@ from arcloom.storage import Store, canonical, digest, verify_audit_chain
 FIXTURE_SIGNING_KEY = "synthetic receipt signing material for tests only"
 
 
+def _observe_fixture_run(conn, sha):
+    Store.event(
+        conn,
+        "tenant-a",
+        "execution.observed",
+        "worker",
+        "case-a",
+        {"run_id": "run-a", "outcome": "fixture", "evidence_hash": sha},
+    )
+
+
+def _replace_fixture_observation(conn, sha):
+    conn.execute("DELETE FROM outbox WHERE tenant='tenant-a'")
+    conn.execute("DELETE FROM events WHERE tenant='tenant-a'")
+    _observe_fixture_run(conn, sha)
+
+
 @pytest.fixture
 def backup(tmp_path):
     store = Store(tmp_path / "source")
@@ -35,7 +52,7 @@ def backup(tmp_path):
     with store.transaction() as conn:
         conn.execute("INSERT INTO tenants(id,revision,created_at) VALUES ('tenant-a','r',0)")
         conn.execute("INSERT INTO tenants(id,revision,created_at) VALUES ('tenant-b','r',0)")
-        Store.event(conn, "tenant-a", "fixture", "owner", "case-a", {})
+        _observe_fixture_run(conn, sha)
         Store.event(conn, "tenant-b", "fixture", "owner", "case-b", {})
         conn.execute(
             "INSERT INTO cases(id,tenant,title,test_id,asset_id,revision,origin,state,researcher,"
@@ -90,7 +107,6 @@ def test_cli_checks_backup_without_workspace_initialization(backup, monkeypatch,
 def test_rejects_rewritten_audit_and_modified_evidence(backup):
     journal, evidence, checkpoint, artifact = backup
     with closing(sqlite3.connect(journal)) as conn, conn:
-        conn.execute("UPDATE events SET payload='{}' WHERE tenant='tenant-a'")
         conn.execute("UPDATE events SET actor='changed' WHERE tenant='tenant-b'")
     artifact.write_text('{"fixture":"changed"}', encoding="utf-8")
     result = check_recovery(journal, evidence, checkpoint)
@@ -108,8 +124,39 @@ def test_rejects_truncated_checkpoint_and_missing_evidence_without_creating_file
     result = check_recovery(journal, evidence, checkpoint)
     assert result["status"] == "invalid"
     assert result["checkpoint_verified"] is False
-    assert result["problems"] == {"audit_chain": 1, "evidence_missing": 1}
+    assert result["problems"] == {
+        "audit_chain": 1,
+        "evidence_missing": 1,
+        "run_without_execution_event": 1,
+    }
     assert not artifact.parent.exists()
+
+
+def test_anchored_execution_without_run_refuses_backup(backup, tmp_path):
+    journal, evidence, checkpoint, artifact = backup
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute("DELETE FROM runs WHERE id='run-a'")
+    artifact.unlink()
+
+    result = check_recovery(journal, evidence, checkpoint)
+    assert result["checkpoint_verified"]
+    assert result["problems"] == {"execution_event_without_run": 1}
+    destination = tmp_path / "rejected"
+    assert create_recovery_backup(journal, evidence, destination, checkpoints=[checkpoint])[
+        "problems"
+    ] == {"execution_event_without_run": 1}
+    assert not destination.exists()
+
+
+def test_duplicate_execution_event_fails_recovery_check(backup):
+    journal, evidence, checkpoint, _ = backup
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        sha = conn.execute("SELECT evidence_hash FROM runs").fetchone()[0]
+        _observe_fixture_run(conn, sha)
+
+    result = check_recovery(journal, evidence, checkpoint)
+    assert result["checkpoint_verified"]
+    assert result["problems"] == {"duplicate_execution_event": 1}
 
 
 def test_rejects_journal_with_sidecars_or_missing_schema(backup, tmp_path):
@@ -267,6 +314,7 @@ def test_backup_preserves_hash_valid_evidence_bytes(backup, tmp_path):
     artifact.with_name(f"{sha}.json").write_bytes(data)
     with closing(sqlite3.connect(journal)) as conn, conn:
         conn.execute("UPDATE runs SET evidence_hash=?", (sha,))
+        _replace_fixture_observation(conn, sha)
     destination = tmp_path / "new-backup"
     assert create_recovery_backup(journal, evidence, destination)["status"] == "ok"
     stored = list((destination / "snapshot" / "evidence").glob("*/*.json"))
@@ -376,7 +424,10 @@ def test_valid_evidence_hash_cannot_hide_a_conflicting_run_row(backup, tmp_path,
         conn.execute(update, ("changed",))
     result = check_recovery(journal, evidence, checkpoint)
     assert result["checkpoint_verified"] and result["checked"]["artifacts"] == 1
-    assert result["status"] == "invalid" and result["problems"] == {"journal_receipt_mismatch": 1}
+    assert result["status"] == "invalid" and result["problems"]["journal_receipt_mismatch"] == 1
+    assert result["problems"].get("execution_event_run_mismatch", 0) == (
+        1 if "outcome" in update else 0
+    )
     destination = tmp_path / "rejected"
     assert create_recovery_backup(journal, evidence, destination)["status"] == "invalid"
     assert not destination.exists()
@@ -426,6 +477,7 @@ def test_hash_and_row_consistency_do_not_substitute_for_receipt_signature(backup
         conn.execute(
             "UPDATE runs SET receipt=?,evidence_hash=?", (canonical(altered), altered_digest)
         )
+        _replace_fixture_observation(conn, altered_digest)
     assert check_recovery(journal, evidence)["status"] == "ok"
     verified = check_recovery(journal, evidence, receipt_signing_key=FIXTURE_SIGNING_KEY)
     assert verified["problems"] == {"receipt_signature_invalid": 1}
