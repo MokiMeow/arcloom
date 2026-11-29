@@ -168,6 +168,12 @@ def main() -> None:
     restore.add_argument(
         "--expected-journal-sha256", required=True, help="Independently trusted snapshot digest"
     )
+    for command in (backup, restore):
+        command.add_argument(
+            "--sync-publication",
+            action="store_true",
+            help="Wait for file and directory syncs and report if a visible publication could not be synced",
+        )
     for command in (recovery, backup, restore):
         command.add_argument(
             "--verify-receipt-signatures",
@@ -221,6 +227,7 @@ def main() -> None:
                 checkpoints=checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 snapshot_timeout=args.snapshot_timeout,
+                sync_publication=args.sync_publication,
             )
         elif args.command == "recovery-restore":
             report = restore_recovery_backup(
@@ -229,6 +236,7 @@ def main() -> None:
                 expected_journal_sha256=args.expected_journal_sha256,
                 checkpoints=checkpoints,
                 receipt_signing_key=receipt_signing_key,
+                sync_publication=args.sync_publication,
             )
         else:
             report = check_recovery(

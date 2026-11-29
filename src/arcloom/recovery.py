@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -46,6 +47,7 @@ def create_recovery_backup(
     checkpoints: Sequence[AuditCheckpoint] = (),
     receipt_signing_key: str | None = None,
     snapshot_timeout: float = 30.0,
+    sync_publication: bool = False,
 ) -> dict:
     """Publish a new, verified backup without altering any existing backup."""
     try:
@@ -81,9 +83,7 @@ def create_recovery_backup(
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
             _write_recovery_receipt(staged / "backup-receipt.json", "arcloom-backup-v1", report)
-            if not _publish_recovery_directory(staged, destination):
-                return {"status": "invalid", "problems": {"destination_exists": 1}}
-            return report
+            return _publish_recovery_directory(staged, destination, report, sync_publication)
     except DomainError as exc:
         code = exc.code
     except TimeoutError:
@@ -100,6 +100,7 @@ def restore_recovery_backup(
     expected_journal_sha256: str,
     checkpoints: Sequence[AuditCheckpoint] = (),
     receipt_signing_key: str | None = None,
+    sync_publication: bool = False,
 ) -> dict:
     """Restore a trusted detached snapshot into a new workspace directory."""
     try:
@@ -147,9 +148,7 @@ def restore_recovery_backup(
                 return {"status": "invalid", "problems": {"journal_changed_during_restore": 1}}
             report["journal_sha256"] = expected
             _write_recovery_receipt(staged / "restore-receipt.json", "arcloom-restore-v1", report)
-            if not _publish_recovery_directory(staged, destination):
-                return {"status": "invalid", "problems": {"destination_exists": 1}}
-            return report
+            return _publish_recovery_directory(staged, destination, report, sync_publication)
     except DomainError as exc:
         code = exc.code
     except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
@@ -184,19 +183,102 @@ def _copy_referenced_evidence(
     return None
 
 
-def _publish_recovery_directory(staged: Path, destination: Path) -> bool:
+def _sync_directory(path: Path) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        native = ctypes.WinDLL("kernel32", use_last_error=True)
+        native.CreateFileW.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        native.CreateFileW.restype = wintypes.HANDLE
+        native.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
+        native.FlushFileBuffers.restype = wintypes.BOOL
+        native.CloseHandle.argtypes = (wintypes.HANDLE,)
+        native.CloseHandle.restype = wintypes.BOOL
+        generic_write, share_all, open_existing, backup_semantics = 0x40000000, 7, 3, 0x02000000
+        handle = native.CreateFileW(
+            str(path), generic_write, share_all, None, open_existing, backup_semantics, None
+        )
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not native.FlushFileBuffers(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            native.CloseHandle(handle)
+    else:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _sync_staged_tree(staged: Path) -> None:
+    with (staged / "journal.sqlite3").open("r+b") as journal:
+        os.fsync(journal.fileno())
+    # The receipt and evidence file writers already sync their own contents.
+    evidence = staged / "evidence"
+    for tenant in evidence.iterdir():
+        _sync_directory(tenant)
+    _sync_directory(evidence)
+    _sync_directory(staged)
+
+
+def _publish_recovery_directory(
+    staged: Path, destination: Path, report: dict, sync_publication: bool
+) -> dict:
+    method = "FlushFileBuffers" if sys.platform == "win32" else "fsync"
+    if sync_publication:
+        try:
+            _sync_staged_tree(staged)
+        except OSError as exc:
+            return {
+                "status": "invalid",
+                "problems": {"staging_sync_failed": 1},
+                "publication_visible": False,
+                "publication_synced": False,
+                "publication_sync_method": method,
+                "publication_sync_error": getattr(exc, "winerror", None) or exc.errno,
+            }
     # Reserve the outer name exclusively before exposing the complete directory.
     try:
         destination.mkdir(mode=0o700)
     except FileExistsError:
-        return False
+        return {"status": "invalid", "problems": {"destination_exists": 1}}
     try:
         staged.rename(destination / staged.name)
     except BaseException:
         with suppress(OSError):
             destination.rmdir()
         raise
-    return True
+    if sync_publication:
+        try:
+            _sync_directory(destination)
+            _sync_directory(staged.parent)
+            _sync_directory(destination.parent)
+        except OSError as exc:
+            return {
+                **report,
+                "status": "uncertain",
+                "problems": {"publication_sync_failed": 1},
+                "publication_visible": True,
+                "publication_synced": False,
+                "publication_sync_method": method,
+                "publication_sync_error": getattr(exc, "winerror", None) or exc.errno,
+            }
+        report.update(
+            publication_visible=True, publication_synced=True, publication_sync_method=method
+        )
+    return report
 
 
 def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:

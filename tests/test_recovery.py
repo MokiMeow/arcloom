@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from io import StringIO
 from pathlib import Path
@@ -555,6 +557,104 @@ def saved_snapshot(backup, tmp_path):
     return snapshot, report["journal_sha256"], checkpoint
 
 
+@pytest.fixture(params=["backup", "restore"])
+def sync_operation(request, backup, saved_snapshot):
+    if request.param == "backup":
+        journal, evidence, _checkpoint, _artifact = backup
+        return "snapshot", [
+            "recovery-backup",
+            "--journal",
+            str(journal),
+            "--evidence",
+            str(evidence),
+        ]
+    snapshot, checksum, _checkpoint = saved_snapshot
+    return "workspace", [
+        "recovery-restore",
+        "--snapshot",
+        str(snapshot),
+        "--expected-journal-sha256",
+        checksum,
+    ]
+
+
+def _run_sync(monkeypatch, capsys, options, target, error=None):
+    monkeypatch.setattr(
+        "sys.argv", ["arcloom", *options, "--sync-publication", "--destination", str(target)]
+    )
+    if error:
+        with pytest.raises(SystemExit) as exited:
+            main()
+        assert exited.value.code == error
+    else:
+        main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_native_publication_sync_succeeds(sync_operation, tmp_path, monkeypatch, capsys):
+    marker, options = sync_operation
+    target = tmp_path / "flushed"
+    report = _run_sync(monkeypatch, capsys, options, target)
+    assert report["status"] == "ok"
+    assert report["publication_visible"] is report["publication_synced"] is True
+    assert report["publication_sync_method"] == (
+        "FlushFileBuffers" if sys.platform == "win32" else "fsync"
+    )
+    copy = target / marker
+    assert (
+        check_recovery(
+            copy / "journal.sqlite3",
+            copy / "evidence",
+            expected_journal_sha256=report["journal_sha256"],
+        )["status"]
+        == "ok"
+    )
+
+
+@pytest.mark.parametrize("after_rename", [False, True])
+def test_publication_sync_failure_reports_visibility_and_safe_retry(
+    sync_operation, tmp_path, monkeypatch, capsys, after_rename
+):
+    from arcloom.recovery import _sync_directory
+
+    marker, options = sync_operation
+    target = tmp_path / "first-sync"
+    problem = "publication_sync_failed" if after_rename else "staging_sync_failed"
+
+    def fail_sync(path):
+        if (after_rename and path == target) or (not after_rename and path.name == "evidence"):
+            assert (target / marker).is_dir() is after_rename
+            raise OSError(errno.EIO, "simulated filesystem sync error")
+        _sync_directory(path)
+
+    with monkeypatch.context() as failure:
+        failure.setattr("arcloom.recovery._sync_directory", fail_sync)
+        report = _run_sync(monkeypatch, capsys, options, target, error=1)
+    assert report["status"] == ("uncertain" if after_rename else "invalid")
+    assert report["problems"] == {problem: 1}
+    assert report["publication_visible"] is after_rename
+    assert report["publication_synced"] is False
+    assert report["publication_sync_error"] == errno.EIO
+    assert target.exists() is after_rename
+    if after_rename:
+        copy = target / marker
+        before = (copy / "journal.sqlite3").read_bytes()
+        assert (
+            check_recovery(
+                copy / "journal.sqlite3",
+                copy / "evidence",
+                expected_journal_sha256=report["journal_sha256"],
+            )["status"]
+            == "ok"
+        )
+        refused = _run_sync(monkeypatch, capsys, options, target, error=1)
+        assert refused["problems"] == {"destination_exists": 1}
+        assert (copy / "journal.sqlite3").read_bytes() == before
+        target = tmp_path / "fresh-sync"
+    retried = _run_sync(monkeypatch, capsys, options, target)
+    assert retried["publication_synced"] is True
+
+
 def test_restored_copy_can_resume_and_preserve_the_saved_history(
     saved_snapshot, tmp_path, monkeypatch, capsys
 ):
@@ -711,11 +811,13 @@ def test_restore_leaves_competing_destination_intact(saved_snapshot, tmp_path, m
     assert (destination / "sentinel").read_bytes() == b"existing destination"
 
 
-@pytest.mark.parametrize("name", ["journal.sqlite3", "evidence"])
+@pytest.mark.parametrize("name", ["journal.sqlite3", "evidence", "artifact"])
 def test_restore_refuses_linked_snapshot_components(saved_snapshot, tmp_path, name):
     snapshot, journal_sha256, _ = saved_snapshot
-    source_path = snapshot / name
-    detached = source_path.rename(tmp_path / name)
+    source_path = (
+        next((snapshot / "evidence").rglob("*.json")) if name == "artifact" else snapshot / name
+    )
+    detached = source_path.rename(tmp_path / f"detached-{source_path.name}")
     try:
         source_path.symlink_to(detached, target_is_directory=detached.is_dir())
     except OSError as exc:
@@ -724,7 +826,8 @@ def test_restore_refuses_linked_snapshot_components(saved_snapshot, tmp_path, na
         raise
     destination = tmp_path / "linked-restore"
     result = restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)
-    assert result["problems"] == {"unsafe_snapshot_path": 1}
+    problem = "evidence_integrity" if name == "artifact" else "unsafe_snapshot_path"
+    assert result["problems"] == {problem: 1}
     assert not destination.exists() and detached.exists()
 
 
