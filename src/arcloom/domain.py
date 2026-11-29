@@ -48,6 +48,13 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class AuditCheckpoint(StrictModel):
+    format: Literal["arcloom-audit-v1"]
+    tenant: Identifier
+    event_count: int = Field(ge=0, le=2**63 - 1, strict=True)
+    head_hash: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+
+
 class ReportInput(StrictModel):
     title: str = Field(min_length=5, max_length=160)
     description: str = Field(min_length=10, max_length=8000)

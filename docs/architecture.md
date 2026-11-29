@@ -86,4 +86,19 @@ One step proposes one hypothesis. Human approvals and reviews advance the loop. 
 
 ## Operating assumptions
 
+### Checking a restored journal
+
+An authenticated `GET /api/audit/verify` scans the workspace history. On
+success, keep the returned `checkpoint` object in independently trusted
+storage. It binds the workspace ID, event count and head hash. After a restore
+or further activity, send that object as the JSON body of
+`POST /api/audit/verify` using the same workspace identity. Cookie sessions
+also require the usual CSRF header. Both calls return a JSON `valid` boolean.
+
+The verifier reads one SQLite snapshot, checks every event, then compares the
+saved hash at its original event count. Later appends are allowed. A shorter
+history, a different prefix or a checkpoint for another workspace returns
+`valid: false`. Keep the earlier checkpoint until the new one passes.
+A checkpoint obtained after a rollback cannot establish what preceded it.
+
 The demonstration uses one journal and bounded worker. Application and runner hosts are trusted. HMAC evidence establishes integrity relative to the signing runner; a compromised host or signing key is outside that trust boundary. Detecting replacement of the entire audit history requires an independently stored head hash. A graph path identifies supported prerequisites; the sequential chain fixture establishes only the specific executed synthetic chain.

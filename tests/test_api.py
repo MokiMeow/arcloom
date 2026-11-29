@@ -11,6 +11,52 @@ def client(runtime):
         yield c
 
 
+def test_audit_checkpoint_across_restore(client, runtime, owner):
+    path = "/api/audit/verify"
+    assert client.get(path).status_code == 401
+    client.headers["Authorization"] = "Bearer " + ADMIN
+    initial = client.get(path).json()["checkpoint"]
+    with runtime.store.transaction() as conn:
+        runtime.store.event(conn, "other", "audit.note", "operator", "other", {})
+        event = runtime.store.event(conn, owner.tenant, "audit.note", owner.id, "demo", {})
+    extended = client.post(path, json=initial).json()
+    assert extended["valid"]
+    latest = extended["checkpoint"]
+    assert latest["event_count"] == initial["event_count"] + 1
+    assert client.post(path, json=latest).json()["valid"]
+    assert client.post(path, json={**latest, "tenant": "other"}).json()["reason"] == (
+        "checkpoint_tenant_mismatch"
+    )
+    assert client.post(path, json={**latest, "head_hash": "f" * 64}).json()["reason"] == (
+        "checkpoint_hash_mismatch"
+    )
+    assert client.post(path, json={**latest, "event_count": True}).status_code == 422
+    assert client.post(path, json={**latest, "format": "unknown"}).status_code == 422
+    with runtime.store.transaction() as conn:
+        conn.execute("DELETE FROM events WHERE event_id=?", (event,))
+    assert client.get(path).json()["valid"]
+    restored = client.post(path, json=latest).json()
+    assert restored == {
+        "valid": False,
+        "checked": initial["event_count"],
+        "reason": "journal_shorter_than_checkpoint",
+    }
+    assert client.post(path, json=initial).json()["valid"]
+
+
+def test_audit_checkpoint_checks_events_after_saved_head(client, runtime, owner):
+    client.headers["Authorization"] = "Bearer " + ADMIN
+    path = "/api/audit/verify"
+    checkpoint = client.get(path).json()["checkpoint"]
+    with runtime.store.transaction() as conn:
+        event = runtime.store.event(conn, owner.tenant, "audit.note", owner.id, "demo", {})
+        conn.execute("UPDATE events SET payload='incomplete' WHERE event_id=?", (event,))
+    result = client.post(path, json=checkpoint).json()
+    assert result["valid"] is False
+    assert result["checked"] == checkpoint["event_count"] + 1
+    assert "checkpoint" not in result
+
+
 def test_authentication_and_csrf(client):
     assert client.get("/api/dashboard").status_code == 401
     response = client.post("/api/auth/login", json={"token": ADMIN})
