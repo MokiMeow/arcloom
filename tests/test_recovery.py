@@ -711,6 +711,42 @@ def test_restore_leaves_competing_destination_intact(saved_snapshot, tmp_path, m
     assert (destination / "sentinel").read_bytes() == b"existing destination"
 
 
+@pytest.mark.parametrize("name", ["journal.sqlite3", "evidence"])
+def test_restore_refuses_linked_snapshot_components(saved_snapshot, tmp_path, name):
+    snapshot, journal_sha256, _ = saved_snapshot
+    source_path = snapshot / name
+    detached = source_path.rename(tmp_path / name)
+    try:
+        source_path.symlink_to(detached, target_is_directory=detached.is_dir())
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink creation requires Developer Mode or elevated privilege")
+        raise
+    destination = tmp_path / "linked-restore"
+    result = restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)
+    assert result["problems"] == {"unsafe_snapshot_path": 1}
+    assert not destination.exists() and detached.exists()
+
+
+def test_dangling_sidecar_still_marks_backup_as_non_detached(saved_snapshot, tmp_path):
+    snapshot, journal_sha256, _ = saved_snapshot
+    journal = snapshot / "journal.sqlite3"
+    sidecar = journal.with_name(journal.name + "-wal")
+    try:
+        sidecar.symlink_to(tmp_path / "absent")
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink creation requires Developer Mode or elevated privilege")
+        raise
+    assert not sidecar.exists() and sidecar.is_symlink()
+    report = check_recovery(journal, snapshot / "evidence", expected_journal_sha256=journal_sha256)
+    assert report["problems"] == {"journal_has_sidecars": 1}
+    destination = tmp_path / "linked-restore"
+    result = restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)
+    assert result["problems"] == {"journal_has_sidecars": 1}
+    assert not destination.exists()
+
+
 def test_receipt_write_failure_prevents_publication(backup, monkeypatch, tmp_path):
     journal, evidence, _, _ = backup
     destination = tmp_path / "receipt-failed"

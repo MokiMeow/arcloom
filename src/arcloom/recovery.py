@@ -232,9 +232,8 @@ def _journal_schema_problem(conn: sqlite3.Connection) -> str | None:
 
 
 def _has_sidecars(journal: Path) -> bool:
-    return any(
-        journal.with_name(journal.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")
-    )
+    sidecars = (journal.with_name(journal.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    return any(path.is_symlink() or path.exists() for path in sidecars)
 
 
 def _file_stamp(journal: Path) -> tuple[int, ...]:
