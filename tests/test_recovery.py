@@ -498,6 +498,8 @@ def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_pat
     )
     assert report["status"] == "ok" and report["checkpoint_verified"]
     snapshot = first / "snapshot"
+    expected_receipt = {"format": "arcloom-backup-v1", **report}
+    assert json.loads((snapshot / "backup-receipt.json").read_bytes()) == expected_receipt
     restored = tmp_path / "restored-workspace"
     shutil.copytree(snapshot, restored)
 
@@ -519,3 +521,17 @@ def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_pat
     assert second["status"] == "ok" and second["checkpoint_verified"]
     assert second["checked"] == {"tenants": 2, "events": 3, "artifacts": 1, "receipt_signatures": 1}
     assert digest((snapshot / "journal.sqlite3").read_bytes()) == report["journal_sha256"]
+
+
+def test_receipt_write_failure_prevents_publication(backup, monkeypatch, tmp_path):
+    journal, evidence, _, _ = backup
+    destination = tmp_path / "receipt-failed"
+
+    def fail_receipt(*_args):
+        raise OSError("simulated receipt write error")
+
+    monkeypatch.setattr("arcloom.recovery._write_backup_receipt", fail_receipt)
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {
+        "backup_failed": 1
+    }
+    assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))

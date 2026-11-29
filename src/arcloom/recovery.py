@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 import sqlite3
 import time
 from collections import Counter
@@ -85,6 +86,7 @@ def create_recovery_backup(
             if report["status"] != "ok":
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
+            _write_backup_receipt(staged / "backup-receipt.json", report)
 
             # Claim a new outer directory exclusively, then expose the entire snapshot at once.
             try:
@@ -115,6 +117,15 @@ def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
             "SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
         )
     }
+
+
+def _write_backup_receipt(path: Path, report: dict) -> None:
+    data = (canonical({"format": "arcloom-backup-v1", **report}) + "\n").encode("utf-8")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _has_expected_schema(conn: sqlite3.Connection) -> bool:
