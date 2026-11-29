@@ -130,6 +130,7 @@ def main() -> None:
     recovery.add_argument("--journal", type=Path, required=True)
     recovery.add_argument("--evidence", type=Path, required=True)
     recovery.add_argument("--checkpoint", type=Path, help="Independently saved audit checkpoint JSON")
+    recovery.add_argument("--expected-journal-sha256", help="Trusted digest of the detached journal")
     backup = sub.add_parser("recovery-backup", help="Create and verify a new detached backup")
     backup.add_argument("--journal", type=Path, required=True)
     backup.add_argument("--evidence", type=Path, required=True)
@@ -169,7 +170,10 @@ def main() -> None:
             except (OSError, ValueError):
                 print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
                 parser.exit(2)
-        report = check_recovery(args.journal, args.evidence, checkpoint)
+        report = check_recovery(
+            args.journal, args.evidence, checkpoint,
+            expected_journal_sha256=args.expected_journal_sha256,
+        )
         print(json.dumps(report, indent=2))
         if report["status"] != "ok":
             parser.exit(1)

@@ -35,7 +35,7 @@ Use a private, already existing destination parent outside the repository. `reco
 arcloom recovery-backup --journal data/journal.sqlite3 --evidence data/evidence --destination /private/backups/backup-001
 ```
 
-The newly published files are in `/private/backups/backup-001/snapshot/`. Save graph state and private configuration independently. Quiesce writers when your recovery plan needs a coordinated checkpoint across those stores. Verify the audit head after restoring and perform a full restore exercise before relying on the procedure.
+The newly published files are in `/private/backups/backup-001/snapshot/`. Retain the `journal_sha256` from the command output in an independent trusted record and pass it to `recovery-check --expected-journal-sha256` before restoring. The digest covers the complete journal file, including state that is not part of the audit chain. It becomes invalid if a tool opens the detached file for writing and changes its bytes. Save graph state and private configuration independently. Quiesce writers when your recovery plan needs a coordinated checkpoint across those stores. Verify the audit head after restoring and perform a full restore exercise before relying on the procedure. [Artifact verification](https://slsa.dev/spec/v1.2/verifying-artifacts)
 
 Before restoring, inspect the detached SQLite backup and its matching evidence directory offline. Keep these files stable for the duration of the check. The database must be a standalone file with no WAL, shared-memory, or rollback-journal sidecars. The check rejects any detected journal changes during verification. Keep the backup and any checkpoint outside the repo and under the same access controls as production data.
 

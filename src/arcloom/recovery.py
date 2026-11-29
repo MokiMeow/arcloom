@@ -1,5 +1,6 @@
 """Offline verification of a detached journal and evidence backup."""
 
+import hashlib
 import sqlite3
 import time
 from collections import Counter
@@ -8,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from arcloom.domain import AuditCheckpoint, DomainError
-from arcloom.evidence import EvidenceStore
+from arcloom.evidence import SHA256, EvidenceStore
 from arcloom.storage import SCHEMA, verify_audit_chain
 
 
@@ -63,6 +64,7 @@ def create_recovery_backup(journal: Path, evidence_root: Path, destination: Path
             report = check_recovery(copied_journal, copied.root)
             if report["status"] != "ok":
                 return report
+            report["journal_sha256"] = _journal_sha256(copied_journal)
 
             # Claim a new outer directory exclusively, then expose the entire snapshot at once.
             try:
@@ -110,13 +112,23 @@ def _file_stamp(journal: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _journal_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def check_recovery(
-    journal: Path, evidence_root: Path, checkpoint: AuditCheckpoint | None = None
+    journal: Path,
+    evidence_root: Path,
+    checkpoint: AuditCheckpoint | None = None,
+    *,
+    expected_journal_sha256: str | None = None,
 ) -> dict:
     """Inspect immutable backup files without starting or modifying a workspace."""
     problems: Counter[str] = Counter()
     checked = {"tenants": 0, "events": 0, "artifacts": 0}
     checkpoint_verified = False
+    digest_verified = False
     try:
         if not journal.is_file():
             problems["journal_missing"] += 1
@@ -126,24 +138,38 @@ def check_recovery(
                 problems["journal_has_sidecars"] += 1
             else:
                 stamp = _file_stamp(journal)
-                checkpoint_verified = _check_backup(
-                    journal, evidence_root, checkpoint, checked, problems
-                )
+                if expected_journal_sha256 is not None:
+                    expected = expected_journal_sha256.lower()
+                    if not SHA256.fullmatch(expected):
+                        problems["invalid_expected_journal_sha256"] += 1
+                    elif _journal_sha256(journal) != expected:
+                        problems["journal_sha256_mismatch"] += 1
+                    else:
+                        digest_verified = True
+                if not problems:
+                    checkpoint_verified = _check_backup(
+                        journal, evidence_root, checkpoint, checked, problems
+                    )
                 if _has_sidecars(journal) or _file_stamp(journal) != stamp:
                     problems["journal_changed_during_check"] += 1
                     checkpoint_verified = False
+                    digest_verified = False
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         problems[
             "unreadable_journal" if isinstance(exc, sqlite3.Error) else "unreadable_backup"
         ] += 1
         checkpoint_verified = False
+        digest_verified = False
     errors = {name: count for name, count in sorted(problems.items()) if count}
-    return {
+    report = {
         "status": "invalid" if errors else "ok",
         "checked": checked,
         "checkpoint_verified": checkpoint_verified,
         "problems": errors,
     }
+    if expected_journal_sha256 is not None:
+        report["journal_sha256_verified"] = digest_verified
+    return report
 
 
 def _check_backup(

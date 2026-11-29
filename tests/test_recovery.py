@@ -271,3 +271,35 @@ def test_backup_rejects_unexpected_schema_before_copying_evidence(backup, monkey
         "journal_schema_mismatch": 1,
     }
     assert not destination.exists()
+
+
+def test_trusted_journal_digest_detects_changes_outside_audit_chain(
+    backup, monkeypatch, capsys, tmp_path
+):
+    journal, evidence, checkpoint, _ = backup
+    result = create_recovery_backup(journal, evidence, tmp_path / "new-backup")
+    root = tmp_path / "new-backup" / "snapshot"
+    detached = root / "journal.sqlite3"
+    trusted = result["journal_sha256"]
+    assert digest(detached.read_bytes()) == trusted
+    args = [
+        "arcloom",
+        "recovery-check",
+        "--journal",
+        str(detached),
+        "--evidence",
+        str(root / "evidence"),
+        "--expected-journal-sha256",
+        trusted.upper(),
+    ]
+    monkeypatch.setattr("sys.argv", args)
+    main()
+    assert json.loads(capsys.readouterr().out)["journal_sha256_verified"] is True
+
+    with closing(sqlite3.connect(detached)) as conn, conn:
+        conn.execute("UPDATE tenants SET revision='later' WHERE id='tenant-a'")
+    assert check_recovery(detached, root / "evidence", checkpoint)["checkpoint_verified"]
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    assert json.loads(capsys.readouterr().out)["problems"] == {"journal_sha256_mismatch": 1}
