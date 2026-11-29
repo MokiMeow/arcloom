@@ -47,6 +47,8 @@ arcloom recovery-check --journal /backup/journal.sqlite3 --evidence /backup/evid
 
 This command checks SQLite integrity, the journal schema and foreign keys, every tenant's audit chain, and the content hash of every distinct evidence artifact referenced by a run. The optional checkpoint, retained independently from the backup, checks the saved audit prefix for its named tenant. A checkpoint saved after the backup will cause that backup to fail the prefix check. The JSON report contains counts and problem codes. Exit status `1` means a failed check and `2` means invalid arguments or checkpoint input. The command opens the snapshot read-only and does not load workspace settings. Graph restoration and receipt signature verification still belong to the full recovery exercise. [SQLite backup API](https://www.sqlite.org/backup.html), [SQLite integrity checks](https://www.sqlite.org/pragma.html#pragma_integrity_check), [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)
 
+The verifier also reconciles each artifact's receipt with the corresponding journal row, including the run, tenant, case, test, revision and outcome. A valid evidence hash alone cannot establish that the journal refers to the correct receipt. A mismatch also blocks `recovery-backup` publication.
+
 Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint.
 
 Use the [migration helper](cloud-hosting.md#migrate-an-existing-journal) to rebuild graph state from the complete journal into a fresh verified target. Keep source settings and evidence until cutover is verified. A stale retained graph is not automatic failover.

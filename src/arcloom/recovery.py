@@ -6,12 +6,13 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from arcloom.domain import AuditCheckpoint, DomainError
 from arcloom.evidence import SHA256, EvidenceStore
-from arcloom.storage import SCHEMA, verify_audit_chain
+from arcloom.storage import SCHEMA, canonical, verify_audit_chain
 
 
 def _snapshot(source: Path, target: Path) -> None:
@@ -233,12 +234,31 @@ def _check_backup(
             problems["evidence_directory_missing"] += 1
             return checkpoint_verified
         evidence = EvidenceStore(evidence_root, create=False)
-        for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
+        rows = conn.execute(
+            "SELECT id,tenant,case_id,test_id,revision,outcome,evidence_hash,receipt "
+            "FROM runs ORDER BY tenant,evidence_hash"
+        )
+        for (tenant, sha), runs in groupby(
+            rows, key=lambda row: (row["tenant"], row["evidence_hash"])
+        ):
             checked["artifacts"] += 1
             try:
-                evidence.get(tenant, sha)
+                receipt = evidence.get(tenant, sha)
+                normalized = canonical(receipt)
             except DomainError as exc:
                 problems[exc.code] += 1
             except (OSError, RecursionError, TypeError, ValueError):
                 problems["unreadable_artifact"] += 1
+            else:
+                for run in runs:
+                    if (
+                        not isinstance(receipt, dict)
+                        or normalized != run["receipt"]
+                        or receipt.get("run_id") != run["id"]
+                        or any(
+                            receipt.get(field) != run[field]
+                            for field in ("tenant", "case_id", "test_id", "revision", "outcome")
+                        )
+                    ):
+                        problems["journal_receipt_mismatch"] += 1
         return checkpoint_verified

@@ -9,14 +9,22 @@ from arcloom.cli import main
 from arcloom.domain import AuditCheckpoint
 from arcloom.evidence import EvidenceStore
 from arcloom.recovery import check_recovery, create_recovery_backup
-from arcloom.storage import Store, digest, verify_audit_chain
+from arcloom.storage import Store, canonical, digest, verify_audit_chain
 
 
 @pytest.fixture
 def backup(tmp_path):
     store = Store(tmp_path / "source")
     evidence = EvidenceStore(tmp_path / "evidence")
-    sha = evidence.put("tenant-a", {"fixture": "synthetic"})
+    receipt = {
+        "run_id": "run-a",
+        "tenant": "tenant-a",
+        "case_id": "case-a",
+        "test_id": "test",
+        "revision": "r",
+        "outcome": "fixture",
+    }
+    sha = evidence.put("tenant-a", receipt)
     with store.transaction() as conn:
         conn.execute("INSERT INTO tenants(id,revision,created_at) VALUES ('tenant-a','r',0)")
         conn.execute("INSERT INTO tenants(id,revision,created_at) VALUES ('tenant-b','r',0)")
@@ -28,8 +36,8 @@ def backup(tmp_path):
             "('case-a','tenant-a','fixture','test','asset','r','report','reported','sample','owner','fixture',0,0)"
         )
         conn.execute(
-            "INSERT INTO runs VALUES ('run-a','tenant-a','case-a','job-a','test','r','fixture',?,'{}',0)",
-            (sha,),
+            "INSERT INTO runs VALUES ('run-a','tenant-a','case-a','job-a','test','r','fixture',?,?,0)",
+            (sha, canonical(receipt)),
         )
     journal = tmp_path / "backup #1.sqlite3"
     with closing(store.connect()) as source, closing(sqlite3.connect(journal)) as dest:
@@ -246,7 +254,8 @@ def test_backup_does_not_replace_a_destination_created_mid_copy(backup, monkeypa
 
 def test_backup_preserves_hash_valid_evidence_bytes(backup, tmp_path):
     journal, evidence, _, artifact = backup
-    data = b'{ "fixture": "noncanonical JSON" }\n'
+    receipt = json.loads(artifact.read_bytes())
+    data = json.dumps(receipt, indent=2).encode("utf-8")
     sha = digest(data)
     artifact.with_name(f"{sha}.json").write_bytes(data)
     with closing(sqlite3.connect(journal)) as conn, conn:
@@ -344,3 +353,23 @@ def test_backup_checks_all_saved_prefixes_before_publication(backup, monkeypatch
     assert create_recovery_backup(journal, evidence, rejected, checkpoints=[a, a])["problems"] == {
         "duplicate_checkpoint_tenant": 1,
     }
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "UPDATE runs SET receipt=?",
+        "UPDATE runs SET revision=?",
+        "UPDATE runs SET outcome=?",
+    ],
+)
+def test_valid_evidence_hash_cannot_hide_a_conflicting_run_row(backup, tmp_path, update):
+    journal, evidence, checkpoint, _ = backup
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute(update, ("changed",))
+    result = check_recovery(journal, evidence, checkpoint)
+    assert result["checkpoint_verified"] and result["checked"]["artifacts"] == 1
+    assert result["status"] == "invalid" and result["problems"] == {"journal_receipt_mismatch": 1}
+    destination = tmp_path / "rejected"
+    assert create_recovery_backup(journal, evidence, destination)["status"] == "invalid"
+    assert not destination.exists()
