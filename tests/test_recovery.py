@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 from contextlib import closing
 from io import StringIO
@@ -487,3 +488,34 @@ def test_sqlite_snapshot_deadline_refuses_publication_and_cleans_staging(
     assert error.value.code == 1
     assert json.loads(capsys.readouterr().out)["problems"] == {"backup_timeout": 1}
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
+
+
+def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_path):
+    journal, evidence, checkpoint, _ = backup
+    first = tmp_path / "first-backup"
+    report = create_recovery_backup(
+        journal, evidence, first, checkpoints=[checkpoint], receipt_signing_key=FIXTURE_SIGNING_KEY
+    )
+    assert report["status"] == "ok" and report["checkpoint_verified"]
+    snapshot = first / "snapshot"
+    restored = tmp_path / "restored-workspace"
+    shutil.copytree(snapshot, restored)
+
+    # The actual Store constructor opens the recovered journal for the next run.
+    store = Store(restored)
+    assert store.verify_audit("tenant-a", checkpoint)["valid"]
+    with store.transaction() as connection:
+        Store.event(connection, "tenant-a", "restore.drill", "owner", "fixture", {})
+    resumed = store.verify_audit("tenant-a", checkpoint)
+    assert resumed["valid"] and resumed["checked"] == 2
+
+    second = create_recovery_backup(
+        store.path,
+        restored / "evidence",
+        tmp_path / "second-backup",
+        checkpoints=[checkpoint],
+        receipt_signing_key=FIXTURE_SIGNING_KEY,
+    )
+    assert second["status"] == "ok" and second["checkpoint_verified"]
+    assert second["checked"] == {"tenants": 2, "events": 3, "artifacts": 1, "receipt_signatures": 1}
+    assert digest((snapshot / "journal.sqlite3").read_bytes()) == report["journal_sha256"]

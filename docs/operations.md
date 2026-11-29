@@ -55,7 +55,7 @@ The verifier also reconciles each artifact's receipt with the corresponding jour
 
 Both recovery commands accept `--verify-receipt-signatures`. The command prompts without echo on a terminal, or reads one line from redirected stdin. It verifies Arcloom's receipt HMACs and reports the number verified. Keep the key out of shell arguments and published runbook logs. Use the original signing key for the snapshot. Backups spanning multiple historical keys still need a separate key-rotation recovery plan. [HMAC](https://www.rfc-editor.org/rfc/rfc2104.html), [Python hidden prompts](https://docs.python.org/3/library/getpass.html#getpass.getpass)
 
-Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint.
+Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint. It also copies a verified snapshot into a separate directory, opens it with the application store, appends to its history, and takes a second verified backup.
 
 Use the [migration helper](cloud-hosting.md#migrate-an-existing-journal) to rebuild graph state from the complete journal into a fresh verified target. Keep source settings and evidence until cutover is verified. A stale retained graph is not automatic failover.
 
