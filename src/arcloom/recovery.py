@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from arcloom.domain import AuditCheckpoint, DomainError
-from arcloom.evidence import SHA256, EvidenceStore
+from arcloom.evidence import SHA256, EvidenceStore, verify_receipt
 from arcloom.storage import SCHEMA, canonical, verify_audit_chain
 
 
@@ -39,6 +39,7 @@ def create_recovery_backup(
     destination: Path,
     *,
     checkpoints: Sequence[AuditCheckpoint] = (),
+    receipt_signing_key: str | None = None,
 ) -> dict:
     """Publish a new, verified backup without altering any existing backup."""
     try:
@@ -69,7 +70,12 @@ def create_recovery_backup(
                     return {"status": "invalid", "problems": {"journal_schema_mismatch": 1}}
                 for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
                     original.copy_to(tenant, sha, copied)
-            report = check_recovery(copied_journal, copied.root, checkpoints=checkpoints)
+            report = check_recovery(
+                copied_journal,
+                copied.root,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
+            )
             if report["status"] != "ok":
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
@@ -132,10 +138,13 @@ def check_recovery(
     *,
     expected_journal_sha256: str | None = None,
     checkpoints: Sequence[AuditCheckpoint] = (),
+    receipt_signing_key: str | None = None,
 ) -> dict:
     """Inspect immutable backup files without starting or modifying a workspace."""
     problems: Counter[str] = Counter()
     checked = {"tenants": 0, "events": 0, "artifacts": 0}
+    if receipt_signing_key is not None:
+        checked["receipt_signatures"] = 0
     checkpoint_verified = False
     digest_verified = False
     entries = [checkpoint, *checkpoints] if checkpoint is not None else checkpoints
@@ -161,7 +170,7 @@ def check_recovery(
                         digest_verified = True
                 if not problems:
                     checkpoint_verified = _check_backup(
-                        journal, evidence_root, anchors, checked, problems
+                        journal, evidence_root, anchors, checked, problems, receipt_signing_key
                     )
                 if _has_sidecars(journal) or _file_stamp(journal) != stamp:
                     problems["journal_changed_during_check"] += 1
@@ -191,6 +200,7 @@ def _check_backup(
     anchors: dict[str, AuditCheckpoint],
     checked: dict[str, int],
     problems: Counter[str],
+    receipt_signing_key: str | None,
 ) -> bool:
     with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -250,6 +260,16 @@ def _check_backup(
             except (OSError, RecursionError, TypeError, ValueError):
                 problems["unreadable_artifact"] += 1
             else:
+                if receipt_signing_key is not None:
+                    signature = receipt.get("signature") if isinstance(receipt, dict) else None
+                    if (
+                        isinstance(signature, str)
+                        and SHA256.fullmatch(signature)
+                        and verify_receipt(receipt, receipt_signing_key)
+                    ):
+                        checked["receipt_signatures"] += 1
+                    else:
+                        problems["receipt_signature_invalid"] += 1
                 for run in runs:
                     if (
                         not isinstance(receipt, dict)

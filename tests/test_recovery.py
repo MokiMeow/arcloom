@@ -2,14 +2,17 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from io import StringIO
 
 import pytest
 
 from arcloom.cli import main
 from arcloom.domain import AuditCheckpoint
-from arcloom.evidence import EvidenceStore
+from arcloom.evidence import EvidenceStore, sign_receipt
 from arcloom.recovery import check_recovery, create_recovery_backup
 from arcloom.storage import Store, canonical, digest, verify_audit_chain
+
+FIXTURE_SIGNING_KEY = "synthetic receipt signing material for tests only"
 
 
 @pytest.fixture
@@ -24,6 +27,7 @@ def backup(tmp_path):
         "revision": "r",
         "outcome": "fixture",
     }
+    receipt["signature"] = sign_receipt(receipt, FIXTURE_SIGNING_KEY)
     sha = evidence.put("tenant-a", receipt)
     with store.transaction() as conn:
         conn.execute("INSERT INTO tenants(id,revision,created_at) VALUES ('tenant-a','r',0)")
@@ -373,3 +377,52 @@ def test_valid_evidence_hash_cannot_hide_a_conflicting_run_row(backup, tmp_path,
     destination = tmp_path / "rejected"
     assert create_recovery_backup(journal, evidence, destination)["status"] == "invalid"
     assert not destination.exists()
+
+
+def test_backup_signature_check_accepts_right_key_and_refuses_wrong_input(
+    backup, monkeypatch, capsys, tmp_path
+):
+    journal, evidence, _, _ = backup
+    args = [
+        "arcloom",
+        "recovery-backup",
+        "--verify-receipt-signatures",
+        "--journal",
+        str(journal),
+        "--evidence",
+        str(evidence),
+        "--destination",
+        str(tmp_path / "signed"),
+    ]
+    monkeypatch.setattr("sys.argv", args)
+    monkeypatch.setattr("sys.stdin", StringIO(FIXTURE_SIGNING_KEY + "\n"))
+    main()
+    assert json.loads(capsys.readouterr().out)["checked"]["receipt_signatures"] == 1
+
+    rejected = tmp_path / "wrong"
+    args[-1] = str(rejected)
+    for value, status, reason in (
+        ("another synthetic value", 1, "receipt_signature_invalid"),
+        ("", 2, "invalid_receipt_key_input"),
+    ):
+        monkeypatch.setattr("sys.stdin", StringIO(value + "\n"))
+        with pytest.raises(SystemExit) as error:
+            main()
+        assert error.value.code == status and not rejected.exists()
+        output = capsys.readouterr().out
+        assert json.loads(output)["problems"] == {reason: 1}
+        assert not value or value not in output
+
+
+def test_hash_and_row_consistency_do_not_substitute_for_receipt_signature(backup):
+    journal, evidence, _, old = backup
+    altered = json.loads(old.read_bytes())
+    altered["signature"] = "f" * 64
+    altered_digest = EvidenceStore(evidence).put("tenant-a", altered)
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute(
+            "UPDATE runs SET receipt=?,evidence_hash=?", (canonical(altered), altered_digest)
+        )
+    assert check_recovery(journal, evidence)["status"] == "ok"
+    verified = check_recovery(journal, evidence, receipt_signing_key=FIXTURE_SIGNING_KEY)
+    assert verified["problems"] == {"receipt_signature_invalid": 1}

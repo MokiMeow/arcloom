@@ -1,9 +1,12 @@
 """Local operator commands. Agents can propose; they never approve themselves."""
 
 import argparse
+import getpass
 import json
 import os
 import secrets
+import sys
+import warnings
 from pathlib import Path
 
 
@@ -23,6 +26,18 @@ def configure(path: Path) -> None:
         stream.writelines(f"{key}={value}\n" for key, value in values.items())
     print(f"Created {path}. The login token is ARCLOOM_ADMIN_TOKEN in that file.")
     print("Use Docker Compose, or set GRAPH_MODE=lite for local Python development.")
+
+
+def _read_recovery_key() -> str:
+    if sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("Receipt signing key: ")
+    else:
+        value = sys.stdin.readline(4097).rstrip("\r\n")
+    if not 1 <= len(value) <= 4096:
+        raise ValueError("The receipt signing key must be nonempty and at most 4096 characters")
+    return value
 
 
 def doctor(runtime, settings, actor) -> dict:
@@ -140,6 +155,11 @@ def main() -> None:
     backup.add_argument("--destination", type=Path, required=True)
     for command in (recovery, backup):
         command.add_argument(
+            "--verify-receipt-signatures",
+            action="store_true",
+            help="Verify receipt HMACs using a hidden prompt or one line from redirected stdin",
+        )
+        command.add_argument(
             "--checkpoint",
             type=Path,
             action="append",
@@ -173,9 +193,18 @@ def main() -> None:
         except (OSError, ValueError):
             print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
             parser.exit(2)
+        try:
+            receipt_signing_key = _read_recovery_key() if args.verify_receipt_signatures else None
+        except (OSError, EOFError, ValueError, getpass.GetPassWarning):
+            print(json.dumps({"status": "invalid", "problems": {"invalid_receipt_key_input": 1}}))
+            parser.exit(2)
         if args.command == "recovery-backup":
             report = create_recovery_backup(
-                args.journal, args.evidence, args.destination, checkpoints=checkpoints
+                args.journal,
+                args.evidence,
+                args.destination,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
             )
         else:
             report = check_recovery(
@@ -183,6 +212,7 @@ def main() -> None:
                 args.evidence,
                 checkpoints=checkpoints,
                 expected_journal_sha256=args.expected_journal_sha256,
+                receipt_signing_key=receipt_signing_key,
             )
         print(json.dumps(report, indent=2))
         if report["status"] != "ok":
