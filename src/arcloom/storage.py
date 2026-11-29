@@ -15,7 +15,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from arcloom.domain import DomainError
+from arcloom.domain import AuditCheckpoint, DomainError
 
 
 def canonical(value: Any) -> str:
@@ -30,6 +30,58 @@ def digest(value: str | bytes) -> str:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
+
+
+def verify_audit_chain(
+    conn: sqlite3.Connection, tenant: str, checkpoint: AuditCheckpoint | None = None
+) -> dict:
+    """Verify history on an existing connection using sqlite3.Row results."""
+    if checkpoint is not None and checkpoint.tenant != tenant:
+        return {"valid": False, "checked": 0, "reason": "checkpoint_tenant_mismatch"}
+    previous, count = "0" * 64, 0
+    prefix_hash = previous
+    rows = conn.execute("SELECT * FROM events WHERE tenant=? ORDER BY seq", (tenant,))
+    for count, row in enumerate(rows, start=1):
+        record = {
+            k: row[k]
+            for k in (
+                "event_id",
+                "tenant",
+                "kind",
+                "actor",
+                "object_id",
+                "at",
+                "previous_hash",
+            )
+        }
+        try:
+            record["payload"] = json.loads(row["payload"])
+            event_hash = digest(canonical(record))
+        except (ValueError, TypeError, RecursionError):
+            return {"valid": False, "checked": count, "first_invalid_seq": row["seq"]}
+        if row["previous_hash"] != previous or event_hash != row["event_hash"]:
+            return {"valid": False, "checked": count, "first_invalid_seq": row["seq"]}
+        previous = event_hash
+        if checkpoint is not None and count == checkpoint.event_count:
+            prefix_hash = event_hash
+    if checkpoint is not None:
+        if count < checkpoint.event_count:
+            return {
+                "valid": False,
+                "checked": count,
+                "reason": "journal_shorter_than_checkpoint",
+            }
+        if prefix_hash != checkpoint.head_hash:
+            return {"valid": False, "checked": count, "reason": "checkpoint_hash_mismatch"}
+    return {
+        "valid": True,
+        "checked": count,
+        "head_hash": previous,
+        "checkpoint": AuditCheckpoint(
+            format="arcloom-audit-v1", tenant=tenant, event_count=count, head_hash=previous
+        ).model_dump(),
+        "note": "Retain the checkpoint in independent trusted storage to verify future history.",
+    }
 
 
 SCHEMA = """
@@ -225,24 +277,9 @@ class Store:
             )
         return eid
 
-    def verify_audit(self, tenant: str) -> dict:
-        previous, count = "0" * 64, 0
-        for row in self.all("SELECT * FROM events WHERE tenant=? ORDER BY seq", (tenant,)):
-            count += 1
-            record = {
-                k: row[k]
-                for k in ("event_id", "tenant", "kind", "actor", "object_id", "at", "previous_hash")
-            }
-            record["payload"] = json.loads(row["payload"])
-            if row["previous_hash"] != previous or digest(canonical(record)) != row["event_hash"]:
-                return {"valid": False, "checked": count, "first_invalid_seq": row["seq"]}
-            previous = row["event_hash"]
-        return {
-            "valid": True,
-            "checked": count,
-            "head_hash": previous,
-            "note": "Hash chain detects changes; export the head to an independent trusted store for anchoring.",
-        }
+    def verify_audit(self, tenant: str, checkpoint: AuditCheckpoint | None = None) -> dict:
+        with closing(self.connect()) as conn:
+            return verify_audit_chain(conn, tenant, checkpoint)
 
     def limit(self, key: str, maximum: int, window: float, now: float | None = None) -> None:
         now = time.time() if now is None else now

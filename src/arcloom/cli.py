@@ -1,9 +1,12 @@
 """Local operator commands. Agents can propose; they never approve themselves."""
 
 import argparse
+import getpass
 import json
 import os
 import secrets
+import sys
+import warnings
 from pathlib import Path
 
 
@@ -23,6 +26,18 @@ def configure(path: Path) -> None:
         stream.writelines(f"{key}={value}\n" for key, value in values.items())
     print(f"Created {path}. The login token is ARCLOOM_ADMIN_TOKEN in that file.")
     print("Use Docker Compose, or set GRAPH_MODE=lite for local Python development.")
+
+
+def _read_recovery_key() -> str:
+    if sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("Receipt signing key: ")
+    else:
+        value = sys.stdin.readline(4097).rstrip("\r\n")
+    if not 1 <= len(value) <= 4096:
+        raise ValueError("The receipt signing key must be nonempty and at most 4096 characters")
+    return value
 
 
 def doctor(runtime, settings, actor) -> dict:
@@ -126,6 +141,52 @@ def main() -> None:
         "doctor", help="Check graph synchronization, runner health, and audit integrity"
     )
     doctor_parser.add_argument("--workspace", type=Path, default=None)
+    recovery = sub.add_parser(
+        "recovery-check", help="Verify a detached journal and evidence backup"
+    )
+    recovery.add_argument("--journal", type=Path, required=True)
+    recovery.add_argument("--evidence", type=Path, required=True)
+    recovery.add_argument(
+        "--expected-journal-sha256", help="Trusted digest of the detached journal"
+    )
+    backup = sub.add_parser("recovery-backup", help="Create and verify a new detached backup")
+    backup.add_argument("--journal", type=Path, required=True)
+    backup.add_argument("--evidence", type=Path, required=True)
+    backup.add_argument("--destination", type=Path, required=True)
+    backup.add_argument(
+        "--snapshot-timeout",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="Deadline for SQLite snapshot copying (default: 30 seconds)",
+    )
+    restore = sub.add_parser(
+        "recovery-restore", help="Restore a verified detached backup into a new workspace"
+    )
+    restore.add_argument("--snapshot", type=Path, required=True)
+    restore.add_argument("--destination", type=Path, required=True)
+    restore.add_argument(
+        "--expected-journal-sha256", required=True, help="Independently trusted snapshot digest"
+    )
+    for command in (backup, restore):
+        command.add_argument(
+            "--sync-publication",
+            action="store_true",
+            help="Wait for file and directory syncs and report if a visible publication could not be synced",
+        )
+    for command in (recovery, backup, restore):
+        command.add_argument(
+            "--verify-receipt-signatures",
+            action="store_true",
+            help="Verify receipt HMACs using a hidden prompt or one line from redirected stdin",
+        )
+        command.add_argument(
+            "--checkpoint",
+            type=Path,
+            action="append",
+            default=[],
+            help="Independently saved audit checkpoint JSON (repeatable)",
+        )
     sub.add_parser("providers", help="Show provider configuration without secrets")
     sub.add_parser(
         "provider-test", help="Explicitly call the selected provider with a synthetic diagnostic"
@@ -142,6 +203,53 @@ def main() -> None:
         "--workspace", type=Path, default=None, help="Use an existing presentation workspace"
     )
     args = parser.parse_args()
+    if args.command in {"recovery-check", "recovery-backup", "recovery-restore"}:
+        from arcloom.domain import AuditCheckpoint
+        from arcloom.recovery import check_recovery, create_recovery_backup, restore_recovery_backup
+
+        try:
+            checkpoints = [
+                AuditCheckpoint.model_validate_json(path.read_bytes()) for path in args.checkpoint
+            ]
+        except (OSError, ValueError):
+            print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
+            parser.exit(2)
+        try:
+            receipt_signing_key = _read_recovery_key() if args.verify_receipt_signatures else None
+        except (OSError, EOFError, ValueError, getpass.GetPassWarning):
+            print(json.dumps({"status": "invalid", "problems": {"invalid_receipt_key_input": 1}}))
+            parser.exit(2)
+        if args.command == "recovery-backup":
+            report = create_recovery_backup(
+                args.journal,
+                args.evidence,
+                args.destination,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
+                snapshot_timeout=args.snapshot_timeout,
+                sync_publication=args.sync_publication,
+            )
+        elif args.command == "recovery-restore":
+            report = restore_recovery_backup(
+                args.snapshot,
+                args.destination,
+                expected_journal_sha256=args.expected_journal_sha256,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
+                sync_publication=args.sync_publication,
+            )
+        else:
+            report = check_recovery(
+                args.journal,
+                args.evidence,
+                checkpoints=checkpoints,
+                expected_journal_sha256=args.expected_journal_sha256,
+                receipt_signing_key=receipt_signing_key,
+            )
+        print(json.dumps(report, indent=2))
+        if report["status"] != "ok":
+            parser.exit(1)
+        return
     if args.command == "configure":
         try:
             configure(args.path)

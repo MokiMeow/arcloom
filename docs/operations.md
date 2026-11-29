@@ -29,7 +29,52 @@ Use `arcloom demo --workspace data/presentation --port 8002` for a separate pers
 
 ## Backup and recovery
 
-For a controlled backup, stop mutation and workers. Save/checkpoint the graph, use SQLite's backup API rather than copying an active WAL database, and copy the evidence directory with separately secured configuration. After restoring, verify the audit head and representative artifact hashes. Perform a full restore exercise before relying on that procedure for durable service operation.
+Use a private, already existing destination parent outside the repository. `recovery-backup` creates a consistent SQLite snapshot using the Online Backup API, copies exactly the evidence referenced by it, and runs the offline verifier before publishing. Writers can continue committing to the source journal. If a referenced artifact is missing or fails its hash check, the command fails and publishes no snapshot. The command refuses an existing destination and does not load workspace settings. [SQLite Online Backup API](https://www.sqlite.org/backup.html), [Python SQLite backup](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
+
+```sh
+arcloom recovery-backup --journal data/journal.sqlite3 --evidence data/evidence --destination /private/backups/backup-001
+```
+
+The SQLite copy checks its 30-second deadline between backup steps. Pass `--snapshot-timeout SECONDS` for a larger or busier journal. An in-flight SQLite step can finish after the deadline. Evidence copying and verification follow the snapshot step and depend on the amount of referenced data. [Python SQLite backup progress](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
+
+Pass `--checkpoint /trusted/tenant-a.json --checkpoint /trusted/tenant-b.json` to `recovery-backup` to require all the saved tenant audit prefixes before publication. `recovery-check` accepts the same repeatable option. `checkpoint_verified` is true when every supplied checkpoint matches. Store each checkpoint independently of the journal. [Append-only log consistency](https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.4)
+
+The newly published files are in `/private/backups/backup-001/snapshot/`. `backup-receipt.json` is published with the journal and evidence, so a caller that loses stdout can still recover the copy's SHA-256 and recorded checks. Retain `journal_sha256` independently in a trusted record and supply it to `recovery-check --expected-journal-sha256` before restoring. The on-disk receipt is unsigned and lives with the backup. The digest covers the entire journal, including state outside the audit chain, and detects subsequent byte changes. Save graph state and private configuration independently. Quiesce writers when your recovery plan needs a coordinated checkpoint across those stores. Verify the audit head after restoring and perform a full restore exercise before relying on the procedure. [Artifact verification](https://slsa.dev/spec/v1.2/verifying-artifacts)
+
+The `snapshot/` child is the publication marker. After a hard process stop, an empty destination can be an unfinished reservation and `.arcloom-backup-*` directories can hold private staged data. Check that no backup process owns those directories before investigating them. Use a fresh destination for the retry. Handle confirmed abandoned files through your private backup retention process. `recovery-backup` leaves existing paths for the operator to inspect.
+
+Before restoring, inspect the detached SQLite backup and its matching evidence directory offline. Keep these files stable for the duration of the check. The database must be a standalone file with no WAL, shared-memory, or rollback-journal sidecars. The check rejects any detected journal changes during verification. Keep the backup and any checkpoint outside the repo and under the same access controls as production data.
+
+```sh
+arcloom recovery-check --journal /backup/journal.sqlite3 --evidence /backup/evidence --checkpoint /trusted/audit.json
+```
+
+This command checks SQLite integrity, the journal schema and foreign keys, every tenant's audit chain, and the content hash of every distinct evidence artifact referenced by a run. An optional checkpoint, retained independently from the backup, checks the saved audit prefix for its named tenant. A checkpoint saved after the backup will cause that backup to fail the prefix check. The JSON report contains counts and problem codes. Exit status `1` means a failed check and `2` means invalid arguments or verifier input. The command opens the snapshot read-only and does not load workspace settings. Graph restoration still belongs to the full recovery exercise. [SQLite backup API](https://www.sqlite.org/backup.html), [SQLite integrity checks](https://www.sqlite.org/pragma.html#pragma_integrity_check), [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)
+
+The verifier reconciles each run with its artifact receipt and exactly one `execution.observed` audit event. It compares the recorded run, tenant, case, outcome and evidence hash across the records that contain them. It also compares the receipt's test and revision with the run. An audit checkpoint confirms the saved chain prefix, and these additional checks confirm that the journal still contains the runs and receipts the events describe. A mismatch also blocks `recovery-backup` publication.
+
+Both recovery commands accept `--verify-receipt-signatures`. The command prompts without echo on a terminal, or reads one line from redirected stdin. It verifies Arcloom's receipt HMACs and reports the number verified. Keep the key out of shell arguments and published runbook logs. Use the original signing key for the snapshot. Backups spanning multiple historical keys still need a separate key-rotation recovery plan. [HMAC](https://www.rfc-editor.org/rfc/rfc2104.html), [Python hidden prompts](https://docs.python.org/3/library/getpass.html#getpass.getpass)
+
+Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint. It also copies a verified snapshot into a separate directory, opens it with the application store, appends to its history, and takes a second verified backup.
+
+## Restore into a new workspace
+
+Use a private destination that does not exist. Supply the exact journal SHA-256 from your independent backup record. The input is the detached `snapshot/` directory created by `recovery-backup`.
+
+```sh
+arcloom recovery-restore --snapshot /private/backups/backup-001/snapshot \
+  --destination /private/restores/restore-001 \
+  --expected-journal-sha256 "$TRUSTED_JOURNAL_SHA256" \
+  --checkpoint /trusted/tenant-a.json
+```
+
+The command copies the standalone journal bytes and the evidence referenced by them. It verifies the digest, supported schema, evidence, and any supplied checkpoints or receipt signatures before exposing `restore-001/workspace/`. It does not open the input journal through SQLite. A live journal with SQLite sidecars requires `recovery-backup` first. Keep the input snapshot stable. The command refuses detected changes to its journal during the copy and leaves existing destinations intact. [SQLite database copies](https://www.sqlite.org/howtocorrupt.html#backup_or_restore_while_a_transaction_is_active)
+
+The resulting `workspace/` contains `journal.sqlite3`, `evidence/`, and an unsigned `restore-receipt.json`. Treat the receipt as the record of the completed local checks. The command does not start the app or restore the graph and private configuration. Validate those separately before selecting the restored workspace as `ARCLOOM_DATA_DIR`. Opening it for normal app operations may change its journal digest. Keep the original backup for future recovery drills. [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)
+
+The `workspace/` child marks publication. If the process stopped abruptly, inspect any empty destination or `.arcloom-restore-*` staging directory only after confirming the process has exited. Retry with a fresh destination. An interrupted retry never overwrites the earlier backup.
+
+Use `--sync-publication` with either backup or restore when the destination must acknowledge file and directory flushes before the CLI reports success. The command syncs the staged contents and the renamed directory entries. The JSON response records `publication_synced`, `publication_visible`, and the directory sync method, `fsync` on POSIX or `FlushFileBuffers` on Windows. A sync failure before publication leaves no destination and reports `staging_sync_failed`. A sync failure after the rename leaves the complete copy visible and reports `status: uncertain` with exit code 1. Recheck that copy against the trusted digest and use a fresh destination for a new attempt. Retain the command's JSON response separately if you need the sync result. The local backup or restore receipt records content verification before the rename. The OS acknowledgements depend on the filesystem and storage device, including whether they honor flushes across a power loss. [Linux directory sync](https://man7.org/linux/man-pages/man2/fsync.2.html), [Windows file and directory handles](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew), [Windows buffer flushing](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
 
 Use the [migration helper](cloud-hosting.md#migrate-an-existing-journal) to rebuild graph state from the complete journal into a fresh verified target. Keep source settings and evidence until cutover is verified. A stale retained graph is not automatic failover.
 

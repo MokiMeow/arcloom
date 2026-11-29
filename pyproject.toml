@@ -36,6 +36,15 @@ dev = [
 arcloom = "arcloom.cli:main"
 arcloom-mcp = "arcloom.mcp_server:main"
 
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "README.md" },
+  { file = "LICENSE" },
+  { dir = "src" },
+  { file = "src/arcloom/**/*.py" },
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

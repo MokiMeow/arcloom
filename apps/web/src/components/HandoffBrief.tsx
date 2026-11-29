@@ -5,9 +5,17 @@ import {
   Network,
   ShieldCheck,
 } from "lucide-react";
-import { useRemote } from "../api";
+import { ApiError, useRemote } from "../api";
 import type { HandoffPacket } from "../types";
 import { ErrorNotice, Loading } from "./ui";
+
+const handoffRetry = {
+  delays: [250, 500, 1000, 2000],
+  shouldRetry: (error: unknown) =>
+    error instanceof ApiError &&
+    ((error.status === 503 && error.code === "graph_sync_pending") ||
+      (error.status === 409 && error.code === "analysis_changed")),
+};
 
 const blockedReasons: Record<string, string> = {
   already_attempted: "Already attempted on this revision",
@@ -85,7 +93,12 @@ export function HandoffBrief({
   openMemory: () => void;
   browserToolsAvailable?: boolean;
 }) {
-  const remote = useRemote<HandoffPacket>("/api/memory/handoff", revision);
+  const remote = useRemote<HandoffPacket>(
+    "/api/memory/handoff",
+    revision,
+    0,
+    handoffRetry,
+  );
   const packet = remote.data && usable(remote.data) ? remote.data : null;
   const invalid = remote.data && !packet;
   // A failed refresh must not present the retained snapshot as a current handoff.
@@ -114,7 +127,11 @@ export function HandoffBrief({
       <ErrorNotice message={remote.error} />
       {remote.error && (
         <div className="handoff-retry">
-          <button className="text-button" onClick={() => void remote.refresh()}>
+          <button
+            className="text-button"
+            disabled={remote.loading}
+            onClick={() => void remote.refresh()}
+          >
             Retry handoff <ArrowRight size={14} />
           </button>
         </div>

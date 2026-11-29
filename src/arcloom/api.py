@@ -19,6 +19,7 @@ from arcloom.config import Settings
 from arcloom.domain import (
     Actor,
     ApprovalInput,
+    AuditCheckpoint,
     DiscoveryInput,
     DomainError,
     LoginInput,
@@ -550,6 +551,10 @@ def create_app(settings: Settings | None = None, runtime: Runtime | None = None)
     @app.get("/api/audit/verify")
     def audit(who: Person, service: Service):
         return service.store.verify_audit(who.tenant)
+
+    @app.post("/api/audit/verify")
+    def verify_checkpoint(checkpoint: AuditCheckpoint, who: Person, service: Service):
+        return service.store.verify_audit(who.tenant, checkpoint)
 
     @app.get("/api/members")
     def members(who: Person, service: Service):

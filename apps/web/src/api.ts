@@ -96,10 +96,49 @@ export function errorText(error: unknown): string {
       ? error.message
       : "An unexpected error occurred.";
 }
+
+type RemoteRetry = {
+  delays: readonly number[];
+  shouldRetry: (error: unknown) => boolean;
+};
+
+function retryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      window.clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+async function readRemote<T>(
+  path: string,
+  signal: AbortSignal,
+  retry?: RemoteRetry,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    signal.throwIfAborted();
+    try {
+      return await request<T>(path, "GET", undefined, signal);
+    } catch (error) {
+      const delay = retry?.delays[attempt];
+      if (delay === undefined || !retry?.shouldRetry(error)) throw error;
+      await retryDelay(delay, signal);
+    }
+  }
+}
+
 export function useRemote<T>(
   path: string | null,
   revision: number,
   interval = 0,
+  retry?: RemoteRetry,
 ) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,8 +146,10 @@ export function useRemote<T>(
   const sequence = useRef(0);
   const pending = useRef<AbortController | null>(null);
   const previousPath = useRef(path);
+  const previousRevision = useRef(revision);
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
+      if (retry && pending.current) return;
       const id = ++sequence.current;
       pending.current?.abort();
       pending.current = null;
@@ -120,11 +161,12 @@ export function useRemote<T>(
       }
       const abort = new AbortController();
       pending.current = abort;
+      if (retry) setLoading(true);
       const cancel = () => abort.abort();
       if (signal?.aborted) cancel();
       else signal?.addEventListener("abort", cancel, { once: true });
       try {
-        const value = await request<T>(path, "GET", undefined, abort.signal);
+        const value = await readRemote<T>(path, abort.signal, retry);
         if (id === sequence.current && !abort.signal.aborted) {
           setData(value);
           setError(null);
@@ -138,13 +180,18 @@ export function useRemote<T>(
         if (id === sequence.current && !abort.signal.aborted) setLoading(false);
       }
     },
-    [path],
+    [path, retry],
   );
   useEffect(() => {
     const abort = new AbortController();
     setLoading(true);
-    if (previousPath.current !== path) setData(null);
+    if (
+      previousPath.current !== path ||
+      (retry && previousRevision.current !== revision)
+    )
+      setData(null);
     previousPath.current = path;
+    previousRevision.current = revision;
     setError(null);
     void refresh(abort.signal);
     const timer = interval
@@ -159,6 +206,13 @@ export function useRemote<T>(
       pending.current = null;
       if (timer) window.clearInterval(timer);
     };
-  }, [path, refresh, revision, interval]);
-  return { data, error, loading, refresh };
+  }, [path, refresh, revision, interval, retry]);
+  const switching =
+    previousPath.current !== path || previousRevision.current !== revision;
+  return {
+    data: retry && switching ? null : data,
+    error: retry && switching ? null : error,
+    loading: loading || Boolean(retry && switching),
+    refresh,
+  };
 }
