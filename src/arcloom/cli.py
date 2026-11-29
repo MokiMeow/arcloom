@@ -126,6 +126,10 @@ def main() -> None:
         "doctor", help="Check graph synchronization, runner health, and audit integrity"
     )
     doctor_parser.add_argument("--workspace", type=Path, default=None)
+    recovery = sub.add_parser("recovery-check", help="Verify a detached journal and evidence backup")
+    recovery.add_argument("--journal", type=Path, required=True)
+    recovery.add_argument("--evidence", type=Path, required=True)
+    recovery.add_argument("--checkpoint", type=Path, help="Independently saved audit checkpoint JSON")
     sub.add_parser("providers", help="Show provider configuration without secrets")
     sub.add_parser(
         "provider-test", help="Explicitly call the selected provider with a synthetic diagnostic"
@@ -142,6 +146,22 @@ def main() -> None:
         "--workspace", type=Path, default=None, help="Use an existing presentation workspace"
     )
     args = parser.parse_args()
+    if args.command == "recovery-check":
+        from arcloom.domain import AuditCheckpoint
+        from arcloom.recovery import check_recovery
+
+        checkpoint = None
+        if args.checkpoint is not None:
+            try:
+                checkpoint = AuditCheckpoint.model_validate_json(args.checkpoint.read_bytes())
+            except (OSError, ValueError):
+                print(json.dumps({"status": "invalid", "problems": {"invalid_checkpoint": 1}}))
+                parser.exit(2)
+        report = check_recovery(args.journal, args.evidence, checkpoint)
+        print(json.dumps(report, indent=2))
+        if report["status"] != "ok":
+            parser.exit(1)
+        return
     if args.command == "configure":
         try:
             configure(args.path)

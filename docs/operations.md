@@ -31,6 +31,16 @@ Use `arcloom demo --workspace data/presentation --port 8002` for a separate pers
 
 For a controlled backup, stop mutation and workers. Save/checkpoint the graph, use SQLite's backup API rather than copying an active WAL database, and copy the evidence directory with separately secured configuration. After restoring, verify the audit head and representative artifact hashes. Perform a full restore exercise before relying on that procedure for durable service operation.
 
+Before restoring, inspect the detached SQLite backup and its matching evidence directory offline. Keep these files stable for the duration of the check. The database must be a standalone file with no WAL, shared-memory, or rollback-journal sidecars. The check rejects any detected journal changes during verification. Keep the backup and any checkpoint outside the repo and under the same access controls as production data.
+
+```sh
+arcloom recovery-check --journal /backup/journal.sqlite3 --evidence /backup/evidence --checkpoint /trusted/audit.json
+```
+
+This command checks SQLite integrity, the journal schema and foreign keys, every tenant's audit chain, and the content hash of every distinct evidence artifact referenced by a run. The optional checkpoint, retained independently from the backup, checks the saved audit prefix for its named tenant. A checkpoint saved after the backup will cause that backup to fail the prefix check. The JSON report contains counts and problem codes. Exit status `1` means a failed check and `2` means invalid arguments or checkpoint input. The command opens the snapshot read-only and does not load workspace settings. Graph restoration and receipt signature verification still belong to the full recovery exercise. [SQLite backup API](https://www.sqlite.org/backup.html), [SQLite integrity checks](https://www.sqlite.org/pragma.html#pragma_integrity_check), [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)
+
+Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint.
+
 Use the [migration helper](cloud-hosting.md#migrate-an-existing-journal) to rebuild graph state from the complete journal into a fresh verified target. Keep source settings and evidence until cutover is verified. A stale retained graph is not automatic failover.
 
 The runner signing key is required to verify old receipts. Key rotation needs a historical-key design so a new signing key does not strand old evidence. Anchor the audit head independently if replacement of the entire local history is a threat you need to detect.
