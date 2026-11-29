@@ -442,3 +442,16 @@ def test_publication_failure_leaves_no_destination_or_staged_files(backup, monke
     monkeypatch.setattr(Path, "rename", fail_copy_publish)
     assert create_recovery_backup(journal, evidence, destination)["problems"] == {"backup_failed": 1}
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
+
+
+def test_publication_interrupt_releases_empty_destination(backup, monkeypatch, tmp_path):
+    journal, evidence, _, _ = backup
+    destination = tmp_path / "interrupted"
+
+    def interrupt(_path, _target):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "rename", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        create_recovery_backup(journal, evidence, destination)
+    assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))

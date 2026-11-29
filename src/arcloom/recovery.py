@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections import Counter
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -87,8 +87,10 @@ def create_recovery_backup(
                 return {"status": "invalid", "problems": {"destination_exists": 1}}
             try:
                 staged.rename(destination / "snapshot")
-            except OSError:
-                destination.rmdir()
+            except BaseException:
+                # Also release an unpublished destination when the operator interrupts the move.
+                with suppress(OSError):
+                    destination.rmdir()
                 raise
             return report
     except DomainError as exc:
