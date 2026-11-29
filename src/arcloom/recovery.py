@@ -1,4 +1,4 @@
-"""Offline verification of a detached journal and evidence backup."""
+"""Offline copy, verification, and restoration of journals and evidence."""
 
 import hashlib
 import json
@@ -67,17 +67,10 @@ def create_recovery_backup(
             staged.mkdir(mode=0o700)
             copied_journal = staged / "journal.sqlite3"
             _snapshot(source, copied_journal, snapshot_timeout)
-            original = EvidenceStore(evidence_root, create=False)
             copied = EvidenceStore(staged / "evidence")
-            # Derive evidence references only from the frozen journal snapshot.
-            with closing(
-                sqlite3.connect(f"{copied_journal.as_uri()}?mode=ro&immutable=1", uri=True)
-            ) as conn:
-                conn.execute("PRAGMA trusted_schema=OFF")
-                if not _has_expected_schema(conn):
-                    return {"status": "invalid", "problems": {"journal_schema_mismatch": 1}}
-                for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
-                    original.copy_to(tenant, sha, copied)
+            problem = _copy_referenced_evidence(copied_journal, evidence_root, copied)
+            if problem:
+                return {"status": "invalid", "problems": {problem: 1}}
             report = check_recovery(
                 copied_journal,
                 copied.root,
@@ -87,20 +80,9 @@ def create_recovery_backup(
             if report["status"] != "ok":
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
-            _write_backup_receipt(staged / "backup-receipt.json", report)
-
-            # Claim a new outer directory exclusively, then expose the entire snapshot at once.
-            try:
-                destination.mkdir(mode=0o700)
-            except FileExistsError:
+            _write_recovery_receipt(staged / "backup-receipt.json", "arcloom-backup-v1", report)
+            if not _publish_recovery_directory(staged, destination):
                 return {"status": "invalid", "problems": {"destination_exists": 1}}
-            try:
-                staged.rename(destination / "snapshot")
-            except BaseException:
-                # Also release an unpublished destination when the operator interrupts the move.
-                with suppress(OSError):
-                    destination.rmdir()
-                raise
             return report
     except DomainError as exc:
         code = exc.code
@@ -109,6 +91,112 @@ def create_recovery_backup(
     except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
         code = "backup_failed"
     return {"status": "invalid", "problems": {code: 1}}
+
+
+def restore_recovery_backup(
+    snapshot: Path,
+    destination: Path,
+    *,
+    expected_journal_sha256: str,
+    checkpoints: Sequence[AuditCheckpoint] = (),
+    receipt_signing_key: str | None = None,
+) -> dict:
+    """Restore a trusted detached snapshot into a new workspace directory."""
+    try:
+        expected = expected_journal_sha256.lower()
+        if not SHA256.fullmatch(expected):
+            return {"status": "invalid", "problems": {"invalid_expected_journal_sha256": 1}}
+        if not snapshot.is_dir():
+            return {"status": "invalid", "problems": {"source_missing": 1}}
+        snapshot = snapshot.resolve(strict=True)
+        journal, evidence_root = snapshot / "journal.sqlite3", snapshot / "evidence"
+        if not journal.is_file() or not evidence_root.is_dir():
+            return {"status": "invalid", "problems": {"source_missing": 1}}
+        if journal.resolve() != journal or evidence_root.resolve() != evidence_root:
+            return {"status": "invalid", "problems": {"unsafe_snapshot_path": 1}}
+        if _has_sidecars(journal):
+            return {"status": "invalid", "problems": {"journal_has_sidecars": 1}}
+        if destination.exists() or destination.is_symlink():
+            return {"status": "invalid", "problems": {"destination_exists": 1}}
+        destination = destination.parent.resolve(strict=True) / destination.name
+        if destination.is_relative_to(snapshot):
+            return {"status": "invalid", "problems": {"destination_inside_snapshot": 1}}
+        source_stamp = _file_stamp(journal)
+        with TemporaryDirectory(
+            prefix=".arcloom-restore-", dir=destination.parent, ignore_cleanup_errors=True
+        ) as temporary:
+            staged = Path(temporary) / "workspace"
+            staged.mkdir(mode=0o700)
+            copied_journal = staged / "journal.sqlite3"
+            if _copy_journal_file(journal, copied_journal) != expected:
+                return {"status": "invalid", "problems": {"journal_sha256_mismatch": 1}}
+            copied = EvidenceStore(staged / "evidence")
+            problem = _copy_referenced_evidence(copied_journal, evidence_root, copied)
+            if problem:
+                return {"status": "invalid", "problems": {problem: 1}}
+            report = check_recovery(
+                copied_journal,
+                copied.root,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
+                expected_journal_sha256=expected,
+            )
+            if report["status"] != "ok":
+                return report
+            if _has_sidecars(journal) or _file_stamp(journal) != source_stamp:
+                return {"status": "invalid", "problems": {"journal_changed_during_restore": 1}}
+            report["journal_sha256"] = expected
+            _write_recovery_receipt(staged / "restore-receipt.json", "arcloom-restore-v1", report)
+            if not _publish_recovery_directory(staged, destination):
+                return {"status": "invalid", "problems": {"destination_exists": 1}}
+            return report
+    except DomainError as exc:
+        code = exc.code
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
+        code = "restore_failed"
+    return {"status": "invalid", "problems": {code: 1}}
+
+
+def _copy_journal_file(source: Path, target: Path) -> str:
+    digest = hashlib.sha256()
+    target.touch(mode=0o600, exist_ok=False)
+    with source.open("rb") as reader, target.open("wb") as writer:
+        for block in iter(lambda: reader.read(1024 * 1024), b""):
+            digest.update(block)
+            writer.write(block)
+        writer.flush()
+        os.fsync(writer.fileno())
+    return digest.hexdigest()
+
+
+def _copy_referenced_evidence(
+    journal: Path, evidence_root: Path, target: EvidenceStore
+) -> str | None:
+    original = EvidenceStore(evidence_root, create=False)
+    # Inspect only the private journal copy when deciding which evidence to copy.
+    with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        problem = _journal_schema_problem(conn)
+        if problem:
+            return problem
+        for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
+            original.copy_to(tenant, sha, target)
+    return None
+
+
+def _publish_recovery_directory(staged: Path, destination: Path) -> bool:
+    # Reserve the outer name exclusively before exposing the complete directory.
+    try:
+        destination.mkdir(mode=0o700)
+    except FileExistsError:
+        return False
+    try:
+        staged.rename(destination / staged.name)
+    except BaseException:
+        with suppress(OSError):
+            destination.rmdir()
+        raise
+    return True
 
 
 def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
@@ -120,8 +208,8 @@ def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
     }
 
 
-def _write_backup_receipt(path: Path, report: dict) -> None:
-    data = (canonical({"format": "arcloom-backup-v1", **report}) + "\n").encode("utf-8")
+def _write_recovery_receipt(path: Path, format_id: str, report: dict) -> None:
+    data = (canonical({"format": format_id, **report}) + "\n").encode("utf-8")
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(data)
@@ -133,6 +221,14 @@ def _has_expected_schema(conn: sqlite3.Connection) -> bool:
     with closing(sqlite3.connect(":memory:")) as reference:
         reference.executescript(SCHEMA)
         return _schema(conn) == _schema(reference)
+
+
+def _journal_schema_problem(conn: sqlite3.Connection) -> str | None:
+    if not _has_expected_schema(conn):
+        return "journal_schema_mismatch"
+    if [row[0] for row in conn.execute("SELECT version FROM schema_version")] != [1]:
+        return "journal_schema_version"
+    return None
 
 
 def _has_sidecars(journal: Path) -> bool:
@@ -264,11 +360,9 @@ def _check_backup(
         if [row[0] for row in conn.execute("PRAGMA integrity_check(1)")] != ["ok"]:
             problems["sqlite_integrity"] += 1
             return False
-        if not _has_expected_schema(conn):
-            problems["journal_schema_mismatch"] += 1
-            return False
-        if [row[0] for row in conn.execute("SELECT version FROM schema_version")] != [1]:
-            problems["journal_schema_version"] += 1
+        schema_problem = _journal_schema_problem(conn)
+        if schema_problem:
+            problems[schema_problem] += 1
             return False
         problems.update({"foreign_key": sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))})
         problems["event_without_tenant"] += conn.execute(

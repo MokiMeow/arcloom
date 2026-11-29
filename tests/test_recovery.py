@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import sqlite3
 from contextlib import closing
 from io import StringIO
@@ -12,7 +11,7 @@ import pytest
 from arcloom.cli import main
 from arcloom.domain import AuditCheckpoint
 from arcloom.evidence import EvidenceStore, sign_receipt
-from arcloom.recovery import check_recovery, create_recovery_backup
+from arcloom.recovery import check_recovery, create_recovery_backup, restore_recovery_backup
 from arcloom.storage import Store, canonical, digest, verify_audit_chain
 
 FIXTURE_SIGNING_KEY = "synthetic receipt signing material for tests only"
@@ -542,7 +541,8 @@ def test_sqlite_snapshot_deadline_refuses_publication_and_cleans_staging(
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
 
 
-def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_path):
+@pytest.fixture
+def saved_snapshot(backup, tmp_path):
     journal, evidence, checkpoint, _ = backup
     first = tmp_path / "first-backup"
     report = create_recovery_backup(
@@ -552,8 +552,51 @@ def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_pat
     snapshot = first / "snapshot"
     expected_receipt = {"format": "arcloom-backup-v1", **report}
     assert json.loads((snapshot / "backup-receipt.json").read_bytes()) == expected_receipt
-    restored = tmp_path / "restored-workspace"
-    shutil.copytree(snapshot, restored)
+    return snapshot, report["journal_sha256"], checkpoint
+
+
+def test_restored_copy_can_resume_and_preserve_the_saved_history(
+    saved_snapshot, tmp_path, monkeypatch, capsys
+):
+    snapshot, journal_sha256, checkpoint = saved_snapshot
+    anchor = tmp_path / "checkpoint.json"
+    anchor.write_text(checkpoint.model_dump_json(), encoding="utf-8")
+    destination = tmp_path / "restored-package"
+    original = {
+        path.relative_to(snapshot): path.read_bytes()
+        for path in snapshot.rglob("*")
+        if path.is_file()
+    }
+    monkeypatch.setattr(
+        "arcloom.config.Settings", lambda: pytest.fail("Settings must stay offline")
+    )
+    monkeypatch.setattr("sys.stdin", StringIO(FIXTURE_SIGNING_KEY + "\n"))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "arcloom",
+            "recovery-restore",
+            "--snapshot",
+            str(snapshot),
+            "--destination",
+            str(destination),
+            "--expected-journal-sha256",
+            journal_sha256,
+            "--checkpoint",
+            str(anchor),
+            "--verify-receipt-signatures",
+        ],
+    )
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok" and report["journal_sha256_verified"]
+    assert report["checkpoint_verified"] and report["checked"]["receipt_signatures"] == 1
+    restored = destination / "workspace"
+    assert (restored / "journal.sqlite3").read_bytes() == original[Path("journal.sqlite3")]
+    assert json.loads((restored / "restore-receipt.json").read_bytes()) == {
+        "format": "arcloom-restore-v1",
+        **report,
+    }
 
     # The actual Store constructor opens the recovered journal for the next run.
     store = Store(restored)
@@ -572,7 +615,100 @@ def test_restored_copy_can_resume_and_preserve_the_saved_history(backup, tmp_pat
     )
     assert second["status"] == "ok" and second["checkpoint_verified"]
     assert second["checked"] == {"tenants": 2, "events": 3, "artifacts": 1, "receipt_signatures": 1}
-    assert digest((snapshot / "journal.sqlite3").read_bytes()) == report["journal_sha256"]
+    assert digest((snapshot / "journal.sqlite3").read_bytes()) == journal_sha256
+    assert all((snapshot / path).read_bytes() == data for path, data in original.items())
+
+
+def test_restore_rejects_wrong_digest_and_missing_evidence(saved_snapshot, tmp_path):
+    snapshot, journal_sha256, _ = saved_snapshot
+    destination = tmp_path / "rejected-restore"
+    assert restore_recovery_backup(snapshot, destination, expected_journal_sha256="0" * 64)[
+        "problems"
+    ] == {"journal_sha256_mismatch": 1}
+    next((snapshot / "evidence").glob("*/*.json")).unlink()
+    assert restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)[
+        "problems"
+    ] == {"evidence_missing": 1}
+    assert not destination.exists()
+
+
+def test_restore_rejects_wal_committed_during_the_copy(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, journal_sha256, _ = saved_snapshot
+    journal = snapshot / "journal.sqlite3"
+    destination = tmp_path / "rejected-restore"
+    original_copy = EvidenceStore.copy_to
+    with closing(sqlite3.connect(journal)) as writer:
+
+        def write_during_copy(source, tenant, sha, target):
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+            Store.event(writer, "tenant-a", "fixture", "owner", "during", {})
+            writer.commit()
+            original_copy(source, tenant, sha, target)
+
+        monkeypatch.setattr(EvidenceStore, "copy_to", write_during_copy)
+        assert restore_recovery_backup(
+            snapshot, destination, expected_journal_sha256=journal_sha256
+        )["problems"] == {"journal_changed_during_restore": 1}
+        assert journal.with_name(journal.name + "-wal").is_file()
+    assert not destination.exists()
+
+
+def test_restore_checks_schema_version_before_evidence(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, _, _ = saved_snapshot
+    journal = snapshot / "journal.sqlite3"
+    with closing(sqlite3.connect(journal)) as conn, conn:
+        conn.execute("UPDATE schema_version SET version=2")
+    monkeypatch.setattr(
+        EvidenceStore, "copy_to", lambda *_args: pytest.fail("Unexpected evidence access")
+    )
+    destination = tmp_path / "rejected-version"
+    result = restore_recovery_backup(
+        snapshot, destination, expected_journal_sha256=digest(journal.read_bytes())
+    )
+    assert result["problems"] == {"journal_schema_version": 1}
+    assert not destination.exists()
+
+
+def test_restore_interrupt_during_evidence_read_can_retry_same_path(
+    saved_snapshot, tmp_path, monkeypatch
+):
+    snapshot, journal_sha256, _ = saved_snapshot
+    destination = tmp_path / "interrupted-restore"
+    original_copy = EvidenceStore.copy_to
+
+    def interrupt_after_copy(source, tenant, sha, target):
+        original_copy(source, tenant, sha, target)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EvidenceStore, "copy_to", interrupt_after_copy)
+        with pytest.raises(KeyboardInterrupt):
+            restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)
+    assert not destination.exists() and not list(tmp_path.glob(".arcloom-restore-*"))
+    assert (
+        restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)[
+            "status"
+        ]
+        == "ok"
+    )
+
+
+def test_restore_leaves_competing_destination_intact(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, journal_sha256, _ = saved_snapshot
+    destination = tmp_path / "contended-restore"
+    original_copy = EvidenceStore.copy_to
+
+    def create_competitor(source, tenant, sha, target):
+        original_copy(source, tenant, sha, target)
+        destination.mkdir()
+        (destination / "sentinel").write_bytes(b"existing destination")
+
+    monkeypatch.setattr(EvidenceStore, "copy_to", create_competitor)
+    assert restore_recovery_backup(snapshot, destination, expected_journal_sha256=journal_sha256)[
+        "problems"
+    ] == {"destination_exists": 1}
+    assert sorted(path.name for path in destination.iterdir()) == ["sentinel"]
+    assert (destination / "sentinel").read_bytes() == b"existing destination"
 
 
 def test_receipt_write_failure_prevents_publication(backup, monkeypatch, tmp_path):
@@ -582,7 +718,7 @@ def test_receipt_write_failure_prevents_publication(backup, monkeypatch, tmp_pat
     def fail_receipt(*_args):
         raise OSError("simulated receipt write error")
 
-    monkeypatch.setattr("arcloom.recovery._write_backup_receipt", fail_receipt)
+    monkeypatch.setattr("arcloom.recovery._write_recovery_receipt", fail_receipt)
     assert create_recovery_backup(journal, evidence, destination)["problems"] == {
         "backup_failed": 1
     }

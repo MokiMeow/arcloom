@@ -160,7 +160,15 @@ def main() -> None:
         metavar="SECONDS",
         help="Deadline for SQLite snapshot copying (default: 30 seconds)",
     )
-    for command in (recovery, backup):
+    restore = sub.add_parser(
+        "recovery-restore", help="Restore a verified detached backup into a new workspace"
+    )
+    restore.add_argument("--snapshot", type=Path, required=True)
+    restore.add_argument("--destination", type=Path, required=True)
+    restore.add_argument(
+        "--expected-journal-sha256", required=True, help="Independently trusted snapshot digest"
+    )
+    for command in (recovery, backup, restore):
         command.add_argument(
             "--verify-receipt-signatures",
             action="store_true",
@@ -189,9 +197,9 @@ def main() -> None:
         "--workspace", type=Path, default=None, help="Use an existing presentation workspace"
     )
     args = parser.parse_args()
-    if args.command in {"recovery-check", "recovery-backup"}:
+    if args.command in {"recovery-check", "recovery-backup", "recovery-restore"}:
         from arcloom.domain import AuditCheckpoint
-        from arcloom.recovery import check_recovery, create_recovery_backup
+        from arcloom.recovery import check_recovery, create_recovery_backup, restore_recovery_backup
 
         try:
             checkpoints = [
@@ -213,6 +221,14 @@ def main() -> None:
                 checkpoints=checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 snapshot_timeout=args.snapshot_timeout,
+            )
+        elif args.command == "recovery-restore":
+            report = restore_recovery_backup(
+                args.snapshot,
+                args.destination,
+                expected_journal_sha256=args.expected_journal_sha256,
+                checkpoints=checkpoints,
+                receipt_signing_key=receipt_signing_key,
             )
         else:
             report = check_recovery(

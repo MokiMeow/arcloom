@@ -57,6 +57,23 @@ Both recovery commands accept `--verify-receipt-signatures`. The command prompts
 
 Run `python -m pytest tests/test_recovery.py` to rehearse with a disposable synthetic journal. It includes changed and missing evidence, an open WAL, and audit history truncated before its checkpoint. It also copies a verified snapshot into a separate directory, opens it with the application store, appends to its history, and takes a second verified backup.
 
+## Restore into a new workspace
+
+Use a private destination that does not exist. Supply the exact journal SHA-256 from your independent backup record. The input is the detached `snapshot/` directory created by `recovery-backup`.
+
+```sh
+arcloom recovery-restore --snapshot /private/backups/backup-001/snapshot \
+  --destination /private/restores/restore-001 \
+  --expected-journal-sha256 "$TRUSTED_JOURNAL_SHA256" \
+  --checkpoint /trusted/tenant-a.json
+```
+
+The command copies the standalone journal bytes and the evidence referenced by them. It verifies the digest, supported schema, evidence, and any supplied checkpoints or receipt signatures before exposing `restore-001/workspace/`. It does not open the input journal through SQLite. A live journal with SQLite sidecars requires `recovery-backup` first. Keep the input snapshot stable. The command refuses detected changes to its journal during the copy and leaves existing destinations intact. [SQLite database copies](https://www.sqlite.org/howtocorrupt.html#backup_or_restore_while_a_transaction_is_active)
+
+The resulting `workspace/` contains `journal.sqlite3`, `evidence/`, and an unsigned `restore-receipt.json`. Treat the receipt as the record of the completed local checks. The command does not start the app or restore the graph and private configuration. Validate those separately before selecting the restored workspace as `ARCLOOM_DATA_DIR`. Opening it for normal app operations may change its journal digest. Keep the original backup for future recovery drills. [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)
+
+The `workspace/` child marks publication. If the process stopped abruptly, inspect any empty destination or `.arcloom-restore-*` staging directory only after confirming the process has exited. Retry with a fresh destination. An interrupted retry never overwrites the earlier backup.
+
 Use the [migration helper](cloud-hosting.md#migrate-an-existing-journal) to rebuild graph state from the complete journal into a fresh verified target. Keep source settings and evidence until cutover is verified. A stale retained graph is not automatic failover.
 
 The runner signing key is required to verify old receipts. Key rotation needs a historical-key design so a new signing key does not strand old evidence. Anchor the audit head independently if replacement of the entire local history is a threat you need to detect.
