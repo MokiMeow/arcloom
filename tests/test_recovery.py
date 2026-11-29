@@ -3,6 +3,7 @@ import os
 import sqlite3
 from contextlib import closing
 from io import StringIO
+from pathlib import Path
 
 import pytest
 
@@ -426,3 +427,18 @@ def test_hash_and_row_consistency_do_not_substitute_for_receipt_signature(backup
     assert check_recovery(journal, evidence)["status"] == "ok"
     verified = check_recovery(journal, evidence, receipt_signing_key=FIXTURE_SIGNING_KEY)
     assert verified["problems"] == {"receipt_signature_invalid": 1}
+
+
+def test_publication_failure_leaves_no_destination_or_staged_files(backup, monkeypatch, tmp_path):
+    journal, evidence, _, _ = backup
+    destination = tmp_path / "rejected"
+    rename = Path.rename
+
+    def fail_copy_publish(path, target):
+        if target == destination / "snapshot":
+            raise OSError("simulated publication failure")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_copy_publish)
+    assert create_recovery_backup(journal, evidence, destination)["problems"] == {"backup_failed": 1}
+    assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
