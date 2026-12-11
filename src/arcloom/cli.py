@@ -168,7 +168,13 @@ def main() -> None:
     restore.add_argument(
         "--expected-journal-sha256", required=True, help="Independently trusted snapshot digest"
     )
-    for command in (backup, restore):
+    mode = restore.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--rehearse",
+        action="store_true",
+        help="Stage and verify a full restore, report its size, then discard the private copy",
+    )
+    for command in (backup, mode):
         command.add_argument(
             "--sync-publication",
             action="store_true",
@@ -240,6 +246,7 @@ def main() -> None:
                 args.snapshot,
                 args.destination,
                 expected_journal_sha256=args.expected_journal_sha256,
+                rehearse=args.rehearse,
                 checkpoints=checkpoints,
                 require_all_checkpoints=args.require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,

@@ -68,6 +68,16 @@ arcloom recovery-restore --snapshot /private/backups/backup-001/snapshot \
   --checkpoint /trusted/tenant-a.json
 ```
 
+**Rehearse before committing disk space.** Add `--rehearse` to the command above.
+Arcloom writes and verifies the full private copy beside the requested destination,
+including the receipt, then removes it. A successful report includes
+`rehearsal: true`, `publication_visible: false`, `file_bytes` for the journal,
+evidence and receipt, and `total_bytes`. These are logical file sizes. Allow extra
+space for filesystem overhead. No destination is reserved. Run the same command
+without `--rehearse` to restore. Rehearsal skips the final rename and publication
+syncs, so it cannot be combined with `--sync-publication`. It does not test graph
+recovery or application startup.
+
 The command copies the standalone journal bytes and the evidence referenced by them. It verifies the digest, supported schema, evidence, and any supplied checkpoints or receipt signatures before exposing `restore-001/workspace/`. It does not open the input journal through SQLite. A live journal with SQLite sidecars requires `recovery-backup` first. Keep the input snapshot stable. The command refuses detected changes to its journal during the copy and leaves existing destinations intact. [SQLite database copies](https://www.sqlite.org/howtocorrupt.html#backup_or_restore_while_a_transaction_is_active)
 
 The resulting `workspace/` contains `journal.sqlite3`, `evidence/`, and an unsigned `restore-receipt.json`. Treat the receipt as the record of the completed local checks. The command does not start the app or restore the graph and private configuration. Validate those separately before selecting the restored workspace as `ARCLOOM_DATA_DIR`. Opening it for normal app operations may change its journal digest. Keep the original backup for future recovery drills. [NIST contingency planning](https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final)

@@ -893,3 +893,74 @@ def test_complete_checkpoint_coverage_before_publication(backup, tmp_path):
     )
     assert result["problems"] == {"tenant_without_checkpoint": 1}
     assert not restored.exists()
+
+
+def test_rehearsal_matches_published_sizes_and_leaves_destination_free(
+    backup, saved_snapshot, tmp_path, monkeypatch, capsys
+):
+    snapshot, checksum, checkpoint = saved_snapshot
+    second_anchor = tmp_path / "tenant-b.json"
+    with closing(sqlite3.connect(backup[0])) as conn:
+        conn.row_factory = sqlite3.Row
+        second = verify_audit_chain(conn, "tenant-b")["checkpoint"]
+    second_anchor.write_text(json.dumps(second), encoding="utf-8")
+    target = tmp_path / "recovered"
+    anchor = tmp_path / "checkpoint.json"
+    anchor.write_text(checkpoint.model_dump_json(), encoding="utf-8")
+    args = [
+        "arcloom",
+        "recovery-restore",
+        "--snapshot",
+        str(snapshot),
+        "--expected-journal-sha256",
+        checksum,
+        "--destination",
+        str(target),
+        "--checkpoint",
+        str(anchor),
+        "--checkpoint",
+        str(second_anchor),
+        "--require-all-checkpoints",
+        "--verify-receipt-signatures",
+    ]
+    monkeypatch.setattr("sys.stdin", StringIO((FIXTURE_SIGNING_KEY + "\n") * 2))
+    monkeypatch.setattr("sys.argv", [*args, "--rehearse"])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok" and report["rehearsal"]
+    assert report["publication_visible"] is False
+    assert report["checkpoint_verified"] and report["checked"]["receipt_signatures"] == 1
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-restore-*"))
+
+    monkeypatch.setattr("sys.argv", args)
+    main()
+    assert "rehearsal" not in json.loads(capsys.readouterr().out)
+    workspace = target / "workspace"
+    assert report["file_bytes"] == {
+        "journal": (workspace / "journal.sqlite3").stat().st_size,
+        "receipt": (workspace / "restore-receipt.json").stat().st_size,
+        "evidence": sum(
+            f.stat().st_size for f in (workspace / "evidence").rglob("*") if f.is_file()
+        ),
+    }
+    assert report["total_bytes"] == sum(report["file_bytes"].values())
+
+
+def test_rehearsal_cannot_publish_or_skip_verification(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, checksum, _ = saved_snapshot
+    target = tmp_path / "recovered"
+
+    def rehearse(**kwargs):
+        return restore_recovery_backup(
+            snapshot, target, expected_journal_sha256=checksum, rehearse=True, **kwargs
+        )
+
+    monkeypatch.setattr(
+        "arcloom.recovery._publish_recovery_directory", lambda *_: pytest.fail("published")
+    )
+    assert rehearse(sync_publication=True)["problems"] == {"conflicting_restore_modes": 1}
+    assert rehearse(require_all_checkpoints=True)["problems"]["tenant_without_checkpoint"]
+    assert rehearse()["status"] == "ok"
+    next(f for f in (snapshot / "evidence").rglob("*") if f.is_file()).unlink()
+    assert rehearse()["status"] == "invalid"
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-restore-*"))

@@ -104,8 +104,11 @@ def restore_recovery_backup(
     require_all_checkpoints: bool = False,
     receipt_signing_key: str | None = None,
     sync_publication: bool = False,
+    rehearse: bool = False,
 ) -> dict:
-    """Restore a trusted detached snapshot into a new workspace directory."""
+    """Verify a private restore, then publish it unless rehearsing."""
+    if rehearse and sync_publication:
+        return {"status": "invalid", "problems": {"conflicting_restore_modes": 1}}
     try:
         expected = expected_journal_sha256.lower()
         if not SHA256.fullmatch(expected):
@@ -127,7 +130,7 @@ def restore_recovery_backup(
             return {"status": "invalid", "problems": {"destination_inside_snapshot": 1}}
         source_stamp = _file_stamp(journal)
         with TemporaryDirectory(
-            prefix=".arcloom-restore-", dir=destination.parent, ignore_cleanup_errors=True
+            prefix=".arcloom-restore-", dir=destination.parent, ignore_cleanup_errors=not rehearse
         ) as temporary:
             staged = Path(temporary) / "workspace"
             staged.mkdir(mode=0o700)
@@ -151,7 +154,27 @@ def restore_recovery_backup(
             if _has_sidecars(journal) or _file_stamp(journal) != source_stamp:
                 return {"status": "invalid", "problems": {"journal_changed_during_restore": 1}}
             report["journal_sha256"] = expected
-            _write_recovery_receipt(staged / "restore-receipt.json", "arcloom-restore-v1", report)
+            receipt = staged / "restore-receipt.json"
+            _write_recovery_receipt(receipt, "arcloom-restore-v1", report)
+            if rehearse:
+                # Include precisely the files a normal restore would publish.
+                # Let TemporaryDirectory finish cleanup before returning success.
+                sizes = {
+                    "journal": copied_journal.stat().st_size,
+                    "evidence": sum(
+                        artifact.stat().st_size
+                        for directory in copied.root.iterdir()
+                        for artifact in directory.iterdir()
+                    ),
+                    "receipt": receipt.stat().st_size,
+                }
+                return {
+                    **report,
+                    "rehearsal": True,
+                    "publication_visible": False,
+                    "file_bytes": sizes,
+                    "total_bytes": sum(sizes.values()),
+                }
             return _publish_recovery_directory(staged, destination, report, sync_publication)
     except DomainError as exc:
         code = exc.code
