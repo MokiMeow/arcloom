@@ -176,6 +176,11 @@ def main() -> None:
         )
     for command in (recovery, backup, restore):
         command.add_argument(
+            "--require-all-checkpoints",
+            action="store_true",
+            help="Require a separate saved audit checkpoint for every tenant",
+        )
+        command.add_argument(
             "--verify-receipt-signatures",
             action="store_true",
             help="Verify receipt HMACs using a hidden prompt or one line from redirected stdin",
@@ -225,6 +230,7 @@ def main() -> None:
                 args.evidence,
                 args.destination,
                 checkpoints=checkpoints,
+                require_all_checkpoints=args.require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 snapshot_timeout=args.snapshot_timeout,
                 sync_publication=args.sync_publication,
@@ -235,6 +241,7 @@ def main() -> None:
                 args.destination,
                 expected_journal_sha256=args.expected_journal_sha256,
                 checkpoints=checkpoints,
+                require_all_checkpoints=args.require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 sync_publication=args.sync_publication,
             )
@@ -243,6 +250,7 @@ def main() -> None:
                 args.journal,
                 args.evidence,
                 checkpoints=checkpoints,
+                require_all_checkpoints=args.require_all_checkpoints,
                 expected_journal_sha256=args.expected_journal_sha256,
                 receipt_signing_key=receipt_signing_key,
             )

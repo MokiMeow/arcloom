@@ -45,6 +45,7 @@ def create_recovery_backup(
     destination: Path,
     *,
     checkpoints: Sequence[AuditCheckpoint] = (),
+    require_all_checkpoints: bool = False,
     receipt_signing_key: str | None = None,
     snapshot_timeout: float = 30.0,
     sync_publication: bool = False,
@@ -77,6 +78,7 @@ def create_recovery_backup(
                 copied_journal,
                 copied.root,
                 checkpoints=checkpoints,
+                require_all_checkpoints=require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,
             )
             if report["status"] != "ok":
@@ -99,6 +101,7 @@ def restore_recovery_backup(
     *,
     expected_journal_sha256: str,
     checkpoints: Sequence[AuditCheckpoint] = (),
+    require_all_checkpoints: bool = False,
     receipt_signing_key: str | None = None,
     sync_publication: bool = False,
 ) -> dict:
@@ -139,6 +142,7 @@ def restore_recovery_backup(
                 copied_journal,
                 copied.root,
                 checkpoints=checkpoints,
+                require_all_checkpoints=require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 expected_journal_sha256=expected,
             )
@@ -370,6 +374,7 @@ def check_recovery(
     *,
     expected_journal_sha256: str | None = None,
     checkpoints: Sequence[AuditCheckpoint] = (),
+    require_all_checkpoints: bool = False,
     receipt_signing_key: str | None = None,
 ) -> dict:
     """Inspect immutable backup files without starting or modifying a workspace."""
@@ -402,7 +407,13 @@ def check_recovery(
                         digest_verified = True
                 if not problems:
                     checkpoint_verified = _check_backup(
-                        journal, evidence_root, anchors, checked, problems, receipt_signing_key
+                        journal,
+                        evidence_root,
+                        anchors,
+                        checked,
+                        problems,
+                        receipt_signing_key,
+                        require_all_checkpoints,
                     )
                 if _has_sidecars(journal) or _file_stamp(journal) != stamp:
                     problems["journal_changed_during_check"] += 1
@@ -433,6 +444,7 @@ def _check_backup(
     checked: dict[str, int],
     problems: Counter[str],
     receipt_signing_key: str | None,
+    require_all_checkpoints: bool,
 ) -> bool:
     with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -457,6 +469,8 @@ def _check_backup(
         if not tenants:
             problems["journal_has_no_tenants"] += 1
         problems["checkpoint_tenant_missing"] += len(anchors.keys() - tenants)
+        if require_all_checkpoints:
+            problems["tenant_without_checkpoint"] += len(tenants - anchors.keys())
         verified_anchors = 0
         for tenant in sorted(tenants):
             anchor = anchors.get(tenant)
@@ -468,7 +482,11 @@ def _check_backup(
             elif anchor is not None:
                 verified_anchors += 1
 
-        checkpoint_verified = bool(anchors) and verified_anchors == len(anchors)
+        checkpoint_verified = (
+            bool(anchors)
+            and verified_anchors == len(anchors)
+            and (not require_all_checkpoints or len(anchors) == len(tenants))
+        )
         _check_observed_runs(conn, problems)
 
         if not evidence_root.is_dir():

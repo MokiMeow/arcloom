@@ -862,3 +862,34 @@ def test_receipt_write_failure_prevents_publication(backup, monkeypatch, tmp_pat
         "backup_failed": 1
     }
     assert not destination.exists() and not list(tmp_path.glob(".arcloom-backup-*"))
+
+
+def test_complete_checkpoint_coverage_before_publication(backup, tmp_path):
+    journal, evidence, first, _ = backup
+    destination = tmp_path / "strict"
+    assert check_recovery(journal, evidence, require_all_checkpoints=True)["problems"] == {
+        "tenant_without_checkpoint": 2
+    }
+    partial = create_recovery_backup(
+        journal, evidence, destination, checkpoints=[first], require_all_checkpoints=True
+    )
+    assert partial["problems"] == {"tenant_without_checkpoint": 1}
+    assert not partial["checkpoint_verified"]
+    assert not destination.exists()
+    with closing(sqlite3.connect(journal)) as conn:
+        conn.row_factory = sqlite3.Row
+        second = AuditCheckpoint.model_validate(verify_audit_chain(conn, "tenant-b")["checkpoint"])
+    complete = create_recovery_backup(
+        journal, evidence, destination, checkpoints=[first, second], require_all_checkpoints=True
+    )
+    assert complete["status"] == "ok" and complete["checkpoint_verified"]
+    restored = tmp_path / "restored"
+    result = restore_recovery_backup(
+        destination / "snapshot",
+        restored,
+        expected_journal_sha256=complete["journal_sha256"],
+        checkpoints=[first],
+        require_all_checkpoints=True,
+    )
+    assert result["problems"] == {"tenant_without_checkpoint": 1}
+    assert not restored.exists()

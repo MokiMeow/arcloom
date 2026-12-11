@@ -85,3 +85,12 @@ The runner signing key is required to verify old receipts. Key rotation needs a 
 Keep the lab and graph private. Public UI hosting needs HTTPS, exact allowed hosts/origins, secure cookies, access control, protected secrets and reviewed network policy. Set `ARCLOOM_COOKIE_SECURE=true` behind HTTPS; the default local HTTP cookie cannot use that flag.
 
 The API needs durable journal/evidence storage and coordinated writers. File-based SQLite requires a deliberate design before adding application replicas. Cloud graph hosting moves only the graph; it does not supply application state or a runner boundary. A remote model API also does not host the application. [Security](security.md) describes the trusted components and requirements for any broader target integration.
+
+### Require an independent checkpoint for every tenant
+
+Add `--require-all-checkpoints` to `recovery-check`, `recovery-backup` or
+`recovery-restore` and repeat `--checkpoint PATH` for each tenant. Supply
+checkpoints from trusted storage separate from the backup. If any tenant
+lacks one, the command fails with a `tenant_without_checkpoint` count and
+publishes no destination. Without this flag only supplied checkpoints are
+required. This check complements the journal digest and receipt signatures.
