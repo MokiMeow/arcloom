@@ -964,3 +964,141 @@ def test_rehearsal_cannot_publish_or_skip_verification(saved_snapshot, tmp_path,
     next(f for f in (snapshot / "evidence").rglob("*") if f.is_file()).unlink()
     assert rehearse()["status"] == "invalid"
     assert not target.exists() and not list(tmp_path.glob(".arcloom-restore-*"))
+
+
+def test_space_check_precedes_staging_and_allows_retry(
+    sync_operation, tmp_path, monkeypatch, capsys
+):
+    marker, options = sync_operation
+    target = tmp_path / "low-space"
+    options = [*options, "--min-free-bytes", "2048"]
+    with monkeypatch.context() as low:
+        low.setattr("arcloom.recovery.disk_usage", lambda _: SimpleNamespace(free=2047))
+        low.setattr("arcloom.recovery.TemporaryDirectory", lambda **_: pytest.fail("staged"))
+        report = _run_sync(low, capsys, options, target, error=1)
+    assert report["problems"] == {"insufficient_free_space": 1}
+    assert report["free_bytes"] == 2047
+    assert report["min_free_bytes"] == 2048
+    assert not target.exists()
+
+    report = _run_sync(monkeypatch, capsys, options, target)
+    assert report["status"] == "ok" and report["publication_synced"]
+    assert (target / marker / "journal.sqlite3").is_file()
+
+
+def test_space_drop_after_sync_prevents_publication(sync_operation, tmp_path, monkeypatch, capsys):
+    from arcloom.recovery import _sync_staged_tree
+
+    marker, options = sync_operation
+    target = tmp_path / "lost-space"
+    free = 10**9
+
+    def finish_sync(staged):
+        nonlocal free
+        _sync_staged_tree(staged)
+        free = 0
+
+    monkeypatch.setattr("arcloom.recovery._sync_staged_tree", finish_sync)
+    monkeypatch.setattr("arcloom.recovery.disk_usage", lambda _: SimpleNamespace(free=free))
+    report = _run_sync(monkeypatch, capsys, [*options, "--min-free-bytes", "1"], target, error=1)
+    assert report["problems"] == {"insufficient_free_space": 1}
+    assert report["free_bytes"] == 0 and report["publication_visible"] is False
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-*-*"))
+
+
+def test_rehearsal_requires_room_for_detached_journal(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, checksum, _ = saved_snapshot
+    target = tmp_path / "rehearsal"
+    journal_size = (snapshot / "journal.sqlite3").stat().st_size
+    monkeypatch.setattr(
+        "arcloom.recovery.disk_usage", lambda _: SimpleNamespace(free=journal_size + 99)
+    )
+    monkeypatch.setattr("arcloom.recovery._copy_journal_file", lambda *_: pytest.fail("copied"))
+    result = restore_recovery_backup(
+        snapshot, target, expected_journal_sha256=checksum, rehearse=True, min_free_bytes=100
+    )
+    assert result["problems"] == {"insufficient_free_space": 1}
+    assert result["required_free_bytes"] == journal_size + 100
+    assert not target.exists()
+
+
+def test_negative_or_unavailable_space_limit_fails_closed(backup, tmp_path, monkeypatch):
+    journal, evidence, _, _ = backup
+    target = tmp_path / "reserve"
+    for value in (-1, 1.5, True):
+        report = create_recovery_backup(journal, evidence, target, min_free_bytes=value)
+        assert report["problems"] == {"invalid_min_free_bytes": 1}
+
+    def unavailable(_):
+        raise OSError("simulated disk usage failure")
+
+    monkeypatch.setattr("arcloom.recovery.disk_usage", unavailable)
+    report = create_recovery_backup(journal, evidence, target, min_free_bytes=10)
+    assert report["problems"] == {"free_space_unavailable": 1}
+    assert not target.exists()
+    assert create_recovery_backup(journal, evidence, target)["status"] == "ok"
+
+
+def test_space_drop_during_journal_copy_stops_before_evidence(
+    sync_operation, tmp_path, monkeypatch, capsys
+):
+    _, options = sync_operation
+    target = tmp_path / "during-copy"
+    samples = iter([10**9, 0])
+    monkeypatch.setattr(
+        "arcloom.recovery.disk_usage", lambda _: SimpleNamespace(free=next(samples))
+    )
+    monkeypatch.setattr(EvidenceStore, "copy_to", lambda *_: pytest.fail("continued copying"))
+    result = _run_sync(monkeypatch, capsys, [*options, "--min-free-bytes", "1"], target, error=1)
+    assert result["problems"] == {"insufficient_free_space": 1}
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-*-*"))
+
+
+def test_rehearsal_samples_actual_staged_space_and_cleans_up(saved_snapshot, tmp_path, monkeypatch):
+    snapshot, checksum, _ = saved_snapshot
+    target = tmp_path / "trial"
+    from shutil import disk_usage
+
+    measurements = []
+
+    def record_sample(path):
+        sample = disk_usage(path)
+        if (path / "restore-receipt.json").is_file():
+            measurements.append(sample.free)
+        return sample
+
+    monkeypatch.setattr("arcloom.recovery.disk_usage", record_sample)
+    report = restore_recovery_backup(
+        snapshot, target, expected_journal_sha256=checksum, min_free_bytes=1, rehearse=True
+    )
+    assert report["status"] == "ok"
+    assert measurements == [report["staged_free_bytes"]]
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-restore-*"))
+
+
+def test_out_of_space_during_receipt_write(sync_operation, tmp_path, monkeypatch, capsys):
+    _, options = sync_operation
+    target = tmp_path / "full"
+
+    def no_room(*_):
+        raise OSError(errno.ENOSPC, "example private storage path")
+
+    monkeypatch.setattr("arcloom.recovery._write_recovery_receipt", no_room)
+    report = _run_sync(monkeypatch, capsys, options, target, error=1)
+    assert report == {"status": "invalid", "problems": {"storage_full": 1}}
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-*-*"))
+
+
+def test_sqlite_reports_full_during_backup(backup, tmp_path, monkeypatch):
+    journal, evidence, _, _ = backup
+    target = tmp_path / "full"
+
+    def full(*_):
+        exc = sqlite3.OperationalError("simulated full database")
+        exc.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise exc
+
+    monkeypatch.setattr("arcloom.recovery._snapshot", full)
+    report = create_recovery_backup(journal, evidence, target)
+    assert report == {"status": "invalid", "problems": {"storage_full": 1}}
+    assert not target.exists() and not list(tmp_path.glob(".arcloom-backup-*"))

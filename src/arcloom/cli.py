@@ -174,6 +174,14 @@ def main() -> None:
         action="store_true",
         help="Stage and verify a full restore, report its size, then discard the private copy",
     )
+    for command in (backup, restore):
+        command.add_argument(
+            "--min-free-bytes",
+            type=int,
+            default=0,
+            metavar="BYTES",
+            help="Check destination free space during staging and before publication (0 disables)",
+        )
     for command in (backup, mode):
         command.add_argument(
             "--sync-publication",
@@ -240,6 +248,7 @@ def main() -> None:
                 receipt_signing_key=receipt_signing_key,
                 snapshot_timeout=args.snapshot_timeout,
                 sync_publication=args.sync_publication,
+                min_free_bytes=args.min_free_bytes,
             )
         elif args.command == "recovery-restore":
             report = restore_recovery_backup(
@@ -251,6 +260,7 @@ def main() -> None:
                 require_all_checkpoints=args.require_all_checkpoints,
                 receipt_signing_key=receipt_signing_key,
                 sync_publication=args.sync_publication,
+                min_free_bytes=args.min_free_bytes,
             )
         else:
             report = check_recovery(

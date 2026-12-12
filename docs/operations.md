@@ -68,6 +68,27 @@ arcloom recovery-restore --snapshot /private/backups/backup-001/snapshot \
   --checkpoint /trusted/tenant-a.json
 ```
 
+**Keep room for other work.** Add `--min-free-bytes 1073741824` to
+`recovery-backup` or `recovery-restore` to require 1 GiB free at each check.
+Zero disables the checks. The option works with rehearsal and with synced
+publication. For a detached restore, the initial check also includes the full
+journal size. Arcloom samples the destination filesystem before staging,
+during journal copying, after each evidence file, and just before publication
+or rehearsal cleanup. With sync enabled the last check follows the staging
+flush. Successful runs with the option report `staged_free_bytes` in the CLI
+output. This sample is taken while the copy still occupies space.
+
+If `insufficient_free_space` appears, compare `free_bytes` with
+`required_free_bytes` at that step. Free space or choose another destination
+and retry. The private copy is discarded. `free_space_unavailable` means the
+filesystem could not report capacity. A filesystem or SQLite limit reached
+during copying can return `storage_full` even with checks disabled.
+Publication sync errors retain their separate visibility and retry rules below.
+
+These samples cannot reserve space. Concurrent writes, allocation granularity,
+SQLite temporary files and quotas can change the outcome between checks.
+Allow additional headroom for them.
+
 **Rehearse before committing disk space.** Add `--rehearse` to the command above.
 Arcloom writes and verifies the full private copy beside the requested destination,
 including the receipt, then removes it. A successful report includes

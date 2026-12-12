@@ -1,5 +1,6 @@
 """Offline copy, verification, and restoration of journals and evidence."""
 
+import errno
 import hashlib
 import json
 import math
@@ -12,6 +13,7 @@ from collections.abc import Sequence
 from contextlib import closing, suppress
 from itertools import groupby
 from pathlib import Path
+from shutil import disk_usage
 from tempfile import TemporaryDirectory
 
 from arcloom.domain import AuditCheckpoint, DomainError
@@ -19,12 +21,50 @@ from arcloom.evidence import SHA256, EvidenceStore, verify_receipt
 from arcloom.storage import SCHEMA, canonical, verify_audit_chain
 
 
-def _snapshot(source: Path, target: Path, timeout_seconds: float) -> None:
+def _copy_error(exc: Exception, fallback: str) -> str:
+    # Filesystem quotas and SQLite limits may be stricter than disk_usage.
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+        return "storage_full"
+    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+        return "storage_full"
+    return fallback
+
+
+class _SpaceShortfall(Exception):
+    def __init__(self, minimum: int, free: int, required: int):
+        self.report = {
+            "status": "invalid",
+            "problems": {"insufficient_free_space": 1},
+            "publication_visible": False,
+            "min_free_bytes": minimum,
+            "free_bytes": free,
+            "required_free_bytes": required,
+        }
+
+
+def _check_space(directory: Path, minimum: int, additional: int = 0) -> int | None:
+    """Sample the staging filesystem. Other writers can still consume space."""
+    if type(minimum) is not int or minimum < 0:
+        raise DomainError("invalid_min_free_bytes", "Expected a nonnegative number of bytes")
+    if minimum == 0:
+        return None
+    try:
+        free = disk_usage(directory).free
+    except OSError as exc:
+        raise DomainError("free_space_unavailable", "Could not measure disk space") from exc
+    if free < minimum + additional:
+        raise _SpaceShortfall(minimum, free, minimum + additional)
+    return free
+
+
+def _snapshot(source: Path, target: Path, timeout_seconds: float, min_free_bytes: int) -> None:
     deadline = time.monotonic() + timeout_seconds
 
-    def check_deadline(_status: int, _remaining: int, _total: int) -> None:
+    def check_progress(_status: int, _remaining: int, _total: int) -> None:
         if time.monotonic() >= deadline:
             raise TimeoutError("SQLite backup did not finish before its deadline")
+        if min_free_bytes:
+            _check_space(target.parent, min_free_bytes)
 
     target.touch(mode=0o600, exist_ok=False)
     # Open the live journal read-only, with normal locking and WAL handling.
@@ -34,7 +74,7 @@ def _snapshot(source: Path, target: Path, timeout_seconds: float) -> None:
         ) as live,
         closing(sqlite3.connect(target, timeout=1)) as snapshot,
     ):
-        live.backup(snapshot, pages=128, progress=check_deadline, sleep=min(0.05, timeout_seconds))
+        live.backup(snapshot, pages=128, progress=check_progress, sleep=min(0.05, timeout_seconds))
         if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
             raise sqlite3.OperationalError("Could not detach backup from WAL")
 
@@ -49,6 +89,7 @@ def create_recovery_backup(
     receipt_signing_key: str | None = None,
     snapshot_timeout: float = 30.0,
     sync_publication: bool = False,
+    min_free_bytes: int = 0,
 ) -> dict:
     """Publish a new, verified backup without altering any existing backup."""
     try:
@@ -63,15 +104,18 @@ def create_recovery_backup(
         destination = destination.parent.resolve(strict=True) / destination.name
         if destination.is_relative_to(evidence_root):
             return {"status": "invalid", "problems": {"destination_inside_evidence": 1}}
+        _check_space(destination.parent, min_free_bytes)
         with TemporaryDirectory(
             prefix=".arcloom-backup-", dir=destination.parent, ignore_cleanup_errors=True
         ) as temporary:
             staged = Path(temporary) / "snapshot"
             staged.mkdir(mode=0o700)
             copied_journal = staged / "journal.sqlite3"
-            _snapshot(source, copied_journal, snapshot_timeout)
+            _snapshot(source, copied_journal, snapshot_timeout, min_free_bytes)
             copied = EvidenceStore(staged / "evidence")
-            problem = _copy_referenced_evidence(copied_journal, evidence_root, copied)
+            problem = _copy_referenced_evidence(
+                copied_journal, evidence_root, copied, min_free_bytes
+            )
             if problem:
                 return {"status": "invalid", "problems": {problem: 1}}
             report = check_recovery(
@@ -85,13 +129,17 @@ def create_recovery_backup(
                 return report
             report["journal_sha256"] = _journal_sha256(copied_journal)
             _write_recovery_receipt(staged / "backup-receipt.json", "arcloom-backup-v1", report)
-            return _publish_recovery_directory(staged, destination, report, sync_publication)
+            return _publish_recovery_directory(
+                staged, destination, report, sync_publication, min_free_bytes
+            )
+    except _SpaceShortfall as exc:
+        return exc.report
     except DomainError as exc:
         code = exc.code
     except TimeoutError:
         code = "backup_timeout"
-    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
-        code = "backup_failed"
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:
+        code = _copy_error(exc, "backup_failed")
     return {"status": "invalid", "problems": {code: 1}}
 
 
@@ -104,6 +152,7 @@ def restore_recovery_backup(
     require_all_checkpoints: bool = False,
     receipt_signing_key: str | None = None,
     sync_publication: bool = False,
+    min_free_bytes: int = 0,
     rehearse: bool = False,
 ) -> dict:
     """Verify a private restore, then publish it unless rehearsing."""
@@ -129,16 +178,23 @@ def restore_recovery_backup(
         if destination.is_relative_to(snapshot):
             return {"status": "invalid", "problems": {"destination_inside_snapshot": 1}}
         source_stamp = _file_stamp(journal)
+        # A detached journal is copied byte for byte. A live SQLite snapshot
+        # can change size, so backup checks its progress instead.
+        _check_space(
+            destination.parent, min_free_bytes, journal.stat().st_size if min_free_bytes else 0
+        )
         with TemporaryDirectory(
             prefix=".arcloom-restore-", dir=destination.parent, ignore_cleanup_errors=not rehearse
         ) as temporary:
             staged = Path(temporary) / "workspace"
             staged.mkdir(mode=0o700)
             copied_journal = staged / "journal.sqlite3"
-            if _copy_journal_file(journal, copied_journal) != expected:
+            if _copy_journal_file(journal, copied_journal, min_free_bytes) != expected:
                 return {"status": "invalid", "problems": {"journal_sha256_mismatch": 1}}
             copied = EvidenceStore(staged / "evidence")
-            problem = _copy_referenced_evidence(copied_journal, evidence_root, copied)
+            problem = _copy_referenced_evidence(
+                copied_journal, evidence_root, copied, min_free_bytes
+            )
             if problem:
                 return {"status": "invalid", "problems": {problem: 1}}
             report = check_recovery(
@@ -168,6 +224,8 @@ def restore_recovery_backup(
                     ),
                     "receipt": receipt.stat().st_size,
                 }
+                if min_free_bytes:
+                    report["staged_free_bytes"] = _check_space(staged, min_free_bytes)
                 return {
                     **report,
                     "rehearsal": True,
@@ -175,19 +233,25 @@ def restore_recovery_backup(
                     "file_bytes": sizes,
                     "total_bytes": sum(sizes.values()),
                 }
-            return _publish_recovery_directory(staged, destination, report, sync_publication)
+            return _publish_recovery_directory(
+                staged, destination, report, sync_publication, min_free_bytes
+            )
+    except _SpaceShortfall as exc:
+        return exc.report
     except DomainError as exc:
         code = exc.code
-    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
-        code = "restore_failed"
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:
+        code = _copy_error(exc, "restore_failed")
     return {"status": "invalid", "problems": {code: 1}}
 
 
-def _copy_journal_file(source: Path, target: Path) -> str:
+def _copy_journal_file(source: Path, target: Path, min_free_bytes: int) -> str:
     digest = hashlib.sha256()
     target.touch(mode=0o600, exist_ok=False)
     with source.open("rb") as reader, target.open("wb") as writer:
         for block in iter(lambda: reader.read(1024 * 1024), b""):
+            if min_free_bytes:
+                _check_space(target.parent, min_free_bytes, len(block))
             digest.update(block)
             writer.write(block)
         writer.flush()
@@ -196,7 +260,7 @@ def _copy_journal_file(source: Path, target: Path) -> str:
 
 
 def _copy_referenced_evidence(
-    journal: Path, evidence_root: Path, target: EvidenceStore
+    journal: Path, evidence_root: Path, target: EvidenceStore, min_free_bytes: int
 ) -> str | None:
     original = EvidenceStore(evidence_root, create=False)
     # Inspect only the private journal copy when deciding which evidence to copy.
@@ -207,6 +271,8 @@ def _copy_referenced_evidence(
             return problem
         for tenant, sha in conn.execute("SELECT DISTINCT tenant,evidence_hash FROM runs"):
             original.copy_to(tenant, sha, target)
+            if min_free_bytes:
+                _check_space(target.root, min_free_bytes)
     return None
 
 
@@ -261,7 +327,7 @@ def _sync_staged_tree(staged: Path) -> None:
 
 
 def _publish_recovery_directory(
-    staged: Path, destination: Path, report: dict, sync_publication: bool
+    staged: Path, destination: Path, report: dict, sync_publication: bool, min_free_bytes: int
 ) -> dict:
     method = "FlushFileBuffers" if sys.platform == "win32" else "fsync"
     if sync_publication:
@@ -282,6 +348,8 @@ def _publish_recovery_directory(
     except FileExistsError:
         return {"status": "invalid", "problems": {"destination_exists": 1}}
     try:
+        if min_free_bytes:
+            report["staged_free_bytes"] = _check_space(staged, min_free_bytes)
         staged.rename(destination / staged.name)
     except BaseException:
         with suppress(OSError):
